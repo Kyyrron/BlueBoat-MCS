@@ -69,16 +69,26 @@ can act (the tooltip says why not):
 * **Arm again** — re-arm the autopilot (the boat briefly leaves override);
   needed after an E-STOP, which disarms, or when arming failed at connection.
   The guardian also arms the boat itself if it has to take over.
-* **Take back control** — fallback only: the guardian hands the boat back by
-  itself as soon as it hears this laptop again, and the run goes on. If the box
-  still says TAKEN OVER once the link is back (older script, or the hand-back
-  failed), this does the same: HOLD, thrusters back to the station, MANUAL.
+* **Take back control** — one press, no question (2026-12-02): the guardian
+  gives the boat back (HOLD, thrusters back to the station, MANUAL); the boat
+  holds where it is, the run stays paused, the motors come back on. Since
+  2026-12-02 the guardian never does this by itself: after a link loss it keeps
+  driving home until you press it (the station warns once the link is fine for
+  5 s). The same button is in the SIGNAL STRENGTH box.
 
 The E-STOP does **not** switch the guardian off. **Turn Off Connection** and
 closing the station ask, while the guardian is ON, whether to turn it **OFF and
 disarm** first (the boat stays put), to **keep it ON** (the boat sees the laptop
 go silent and, after 15 s, retraces its path back), or to cancel. Outside a real-robot session (Gazebo,
 bag replay) the box is greyed.
+
+During a **weak-link return** (below) the box says **RETURNING — weak link: the
+boat retraces its path / follows the safety way back; Take back control when
+ready**; after a link loss **TAKEN OVER — boat in GUIDED; drives home until Take
+back control**. **Take back control** and **Turn OFF** give the boat back (it
+holds, run paused, motors on). **Apply settings** also writes the neutral and
+takeover delays chosen in the SIGNAL STRENGTH box's **?** window (7 s / 15 s by
+default; neutral after 3 s until 2026-12-02).
 
 **Robot** — world coordinates, GPS (when fixed), heading, speed, active
 controller, mission state (an aggregated readiness count over FCU connection,
@@ -162,6 +172,79 @@ no GPS). Only the
 vehicle icon rotates, exactly like QGroundControl. A briefly empty map right
 after a real-water launch is expected, not a fault; manual-target clicks
 during that window are refused rather than sent somewhere wrong.
+**Signal strength (real-robot sessions, 2026-12-02)** — a floating box in the
+**top-left corner of the map**, beside the GUARDIAN box: the boat's WiFi link to
+the Base Station, as the Base Station's router receives it (read by the guardian
+companion once a second). A bar from 0 % (red end) to 100 % (green end), filled
+in the level's colour, ticks at the level edges, and the line of the owner's test
+script: **-68 dBm · 64 % · FAIR**. Levels: **GOOD** ≥ −65 dBm, **FAIR** ≥ −75,
+**WEAK - risky** ≥ −82, **BAD - loss likely** below, **NO BOAT on the WiFi**
+(the router does not see the boat: warning and red area, but no return — a full
+loss is the guardian's), **NO DATA** (grey: the router could not be read; never
+counts as weak). Rows: **Heartbeat** (the autopilot's last heartbeat; *SILENT*
+after 3 s: warning only), **Auto-return** (*armed — after 5 s BAD*; *BAD — return
+in 3 s*; *RETURNING*; *RETURNING — link fine: Take back control*; *TAKEN OVER…*;
+*taking back control…*; *motors held*; *off: guardian OFF / E-STOP latched / boat
+disarmed / old script…*), **Take back control** (while the guardian drives the
+boat; green once the link is fine), **Router** (*read · 1
+station on the WiFi*, or why there is no data: *router login refused* = set
+`"link": {"router_password": "..."}` in `~/.config/blueboat_mcs/config.json`).
+Thresholds and timers are in the same `"link"` section (not yet checked on the
+boat).
+
+The small **?** at the right of the level line opens a window (not modal: the map
+stays usable) with two tabs. **What the boat does** sums up, in a few lines each,
+every behaviour of the boat, the guardian and the weak-link return: *when*, *what
+the boat does*, *how control comes back*, with the values in use (the boat's own
+neutral / takeover delays as the GUARDIAN box's Check read them).
+**Settings (laptop)** edits the weak-link thresholds and timers (levels in dBm,
+heartbeat silence, the 5 s of BAD before the return, the 5 s of a fine link before
+Take back control is offered, the warning repeat, auto-return and sounds on /
+off). They live on this laptop only: nothing on the boat changes. **Apply and
+save** acts at once and writes them into the `"link"` section of `config.json`
+(every other key, the router password included, is kept; a file that does not
+parse is left alone and the values only apply to this session); **Defaults** and
+**Revert** fill the form. Below them, **On the boat**: the guardian's two delays
+(thrusters neutral after, the guardian takes over after; 7 s / 15 s by default),
+with what the autopilot holds as Check read it (*DIFFERENT* when it does not
+match). **Apply guardian settings** asks for confirmation, then the guardian
+companion writes them on the autopilot and reads them back; the window says
+*Writing to the autopilot…*, then *Written on the autopilot — …* (green) or *NOT
+written: …* (red, with the reason: a run active, the guardian driving, an old
+script, no answer). Written, they are kept in `config.json` (`"guardian"`) and
+become what Check compares with and Apply settings writes.
+
+* **Warning** — every new weak episode (WEAK or worse after at least 30 s
+  without): a big red banner under the top of the map and a sound. A click on
+  the banner hides it; it never blocks the window.
+* **Weak-link area** — wherever the boat was while the link was WEAK or worse,
+  the map is painted translucent red (darker where BAD). It is not a layer: it
+  cannot be hidden, and only **Clear Paths** empties it (START RUN does not).
+* **Weak-link return** — 5 s continuously BAD (a measured signal while the boat
+  still hears the station) with the guardian ON and the boat armed: a second
+  sound, banner *WEAK-LINK RETURN*; the station places a **Manual Target** at
+  the boat (a run is **paused**: the crosshair and *Continue Original Mission*
+  appear), stops the motors and orders the guardian to take over now: the boat
+  drives home like after a link loss (safety way back or its trail, LOITER at
+  the end). START RUN waits during a return and while the motors are held.
+* **A full loss** (no heartbeat, the boat off the WiFi) — warning and red area
+  only: the station orders nothing, the guardian's own delays act.
+* **Control back** — the guardian keeps driving home until you take control
+  back (never at the first heartbeat). Once the link is fine for 5 s (heartbeat
+  here, signal not WEAK), a green banner *LINK FINE AGAIN*, a rising sound and
+  the highlighted **Take back control** button say so; the same after a link-loss
+  takeover. **One press**: the boat **keeps station where it is, the run still
+  paused**, the motors come back on: you decide (**Continue Original Mission**,
+  **STOP RUN**, arrows). Not confirmed in 15 s: a banner asks to press again.
+* **Refused** — if the guardian refuses the order (rare: the autopilot had just
+  restarted, or the guardian was being turned OFF), you get control back at
+  once: the boat holds where it is (run paused), motors on.
+* **The operator wins** — with an E-STOP latched, or the boat disarmed, there is
+  no return (the banner only warns). An **E-STOP** during a return cancels it:
+  the guardian gives the boat back and it stays stopped until **Motors back ON**
+  (this box), which first moves the hold target to where the boat is. **Turn
+  OFF** is a Take back control. A new return is possible after 5 s of good link.
+
 **Replay** — during a *From a ros2bag* launch the top-left corner holds the
 **REPLAY** box instead of the sea state: the recorded **Run** (and whether it
 plays in the empty world or a personalized one), the **Time** played against
@@ -271,7 +354,7 @@ driving needed; watch "georef" in the status bar.
 Robot**, which recenters the view on the boat exactly once (the camera then
 stays completely free — it is never a follow mode), and **Clear Paths**, which
 wipes the robot trail and the pinger trails and raw fixes from the map without touching
-recorded data.
+recorded data, and (2026-12-02) the red weak-link area.
 
 **Live distance** — robot↔current-target distance versus experiment time; the
 title states whether the target is the pinger, the path target or a manual

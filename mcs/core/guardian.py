@@ -9,10 +9,11 @@ The companion reports on ``/link_guardian/status`` (String JSON, 1 Hz) and obeys
 station adds no guardian logic of its own: this module only turns the companion's
 report into what the GUARDIAN box shows and which of its buttons may act.
 
-The script takes over after ``LGRD_TIMEOUT`` (15 s), retraces the boat's own
-trail in reverse, and hands control back by itself on the first laptop
-heartbeat, so the run goes on: Take back control is only a fallback (an older
-script, or a hand-back that failed).
+The script takes over after ``LGRD_TIMEOUT`` (15 s) and retraces the boat's own
+trail in reverse. Since 2026-12-02 (owner) it drives home until the operator presses
+Take back control (``reclaim``: the script hands back on ``LGRD_RTH = 3``; the boat
+holds where it is, the run paused) or turns the guardian OFF; never at the first
+laptop heartbeat (an older script still does).
 
 Safety way back (2026-11-25): during a run of a GPS-anchored path that carries
 one, the station sends it with ``safety_load`` at START RUN (``safety_clear`` at
@@ -27,6 +28,12 @@ Home** (``{cmd: set_home}``): the script restarts its trail at the boat's positi
 The companion reports it as the status ``home`` (``{lat, lon, source: "guardian ON"
 | "Set Home"}``; ``"autopilot HOME"`` from an older script, which has no Set Home);
 the map draws it as "Guardian Home" (:func:`guardian_home_point`).
+
+Weak link (2026-12-02, owner order): the status also carries ``link`` (the Base Station
+router's view of the boat's WiFi, raw) and ``rth`` (the weak-link return:
+``{state: idle|starting|returning|stopping|refused|failed, detail, seq, want}``); the
+command adds ``rth_start`` / ``rth_stop``. The station's rules are ``core/link.py``; this
+module only words the state line of a return.
 
 Qt-free and rclpy-free, so the smoke test can pin every rule.
 """
@@ -64,6 +71,8 @@ class GuardianReadout:
     busy: str | None = None
     ack: dict | None = None                  # {seq, cmd, ok, detail, t}
     safety: dict | None = None               # {state, n, run, detail} (2026-11-25)
+    link: dict | None = None                 # router's view of the WiFi (2026-12-02)
+    rth: dict | None = None                  # weak-link return {state, detail, seq, want}
 
     @classmethod
     def from_json(cls, payload: dict, received_mono: float | None = None
@@ -90,6 +99,8 @@ class GuardianReadout:
             ack=ack if isinstance(ack, dict) else None,
             safety=(payload.get("safety") if isinstance(payload.get("safety"), dict)
                     else None),
+            link=payload.get("link") if isinstance(payload.get("link"), dict) else None,
+            rth=payload.get("rth") if isinstance(payload.get("rth"), dict) else None,
         )
 
     def fresh(self, now: float | None = None, max_age_s: float = STATUS_FRESH_S) -> bool:
@@ -108,6 +119,17 @@ class GuardianReadout:
     def safety_state(self) -> str:
         """'none' | 'loading' | 'ready' | 'failed' ('none' from an older companion)."""
         return str((self.safety or {}).get("state") or "none")
+
+    @property
+    def rth_state(self) -> str:
+        """The weak-link return: 'idle' | 'starting' | 'returning' | 'stopping' |
+        'refused' | 'failed' ('idle' from an older companion)."""
+        return str((self.rth or {}).get("state") or "idle")
+
+    @property
+    def rth_supported(self) -> bool:
+        """The script on the autopilot has LGRD_RTH (the last check says so)."""
+        return bool((self.check or {}).get("rth"))
 
     def check_items(self) -> list[dict]:
         items = (self.check or {}).get("items") or []
@@ -252,8 +274,13 @@ def summarize(r: GuardianReadout | None, *, real_session: bool, companion_found:
         state, level = "OFF — the boat will NOT return on link loss", "warn"
     elif r.guardian_on is None:
         state, level = "Switching the guardian ON…", "info"
+    elif r.rth_state in ("starting", "returning") and (r.rth or {}).get("want"):
+        # (2026-12-02) The station's weak-link return (core/link.py).
+        state = (f"RETURNING — weak link: the boat {way}; Take back control when ready"
+                 if r.rth_state == "returning" else "RETURNING — weak link: ordering the guardian…")
+        level = "err"
     elif armed and autonomous:
-        state = f"TAKEN OVER — boat in {mode}; handing back… (else Take back control)"
+        state = f"TAKEN OVER — boat in {mode}; drives home until Take back control"
         level = "err"
     elif armed and safety == "failed":
         state, level = ("ON — safety way back NOT loaded: retraces its trail instead",

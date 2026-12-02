@@ -37,6 +37,7 @@ import numpy as np
 from mcs.config.settings import AppConfig
 from mcs.core.clock import station_clock
 from mcs.core.geo import GeoReferencer
+from mcs.core.link import LinkArea
 from mcs.core.pinger_filter import (
     MODE_FOLLOW,
     MODE_LOG,
@@ -334,6 +335,11 @@ class SessionState:
     # run's GPS-anchored path, or a Gazebo launch's): drawn like the designer, so a path's
     # way back is visible whenever the path is. [] = none.
     planned_safety_way_back: list = field(default_factory=list)
+    # (2026-12-02) The weak-link return (core/link.py, set by the main window each tick):
+    # "" | "returning" | "handback"; and the motor gate it closed, not re-opened yet.
+    # START RUN waits for both.
+    link_return: str = ""
+    link_motors_held: bool = False
 
     @property
     def run_in_progress(self) -> bool:
@@ -379,6 +385,11 @@ class DataStore:
         self.sea = None                           # SeaReadout | None (sim only)
         self.replay = None                        # ReplayReadout | None (bag replay)
         self.guardian = None                      # GuardianReadout | None (real sessions)
+        # (2026-12-02) Weak WiFi link: the autopilot's last heartbeat (station clock,
+        # /mavros/state with connected), and where the link was low (lat/lon cells;
+        # cleared only by Clear Paths, MainWindow._on_clear_paths).
+        self.fcu_heartbeat_t: float | None = None
+        self.link_area = LinkArea(cell_m=self.cfg.link.area_cell_m)
 
     # -------------------------------------------------------------- updates
     def on_odom(self, t: float, pose, twist) -> None:
@@ -454,6 +465,10 @@ class DataStore:
         self.robot.fcu_connected = connected
         self.robot.armed = armed
         self.robot.fcu_mode = mode
+        # MAVROS publishes State on every autopilot heartbeat, and once more with
+        # connected False when its own timeout fires: only the former is a heartbeat.
+        if connected:
+            self.fcu_heartbeat_t = t
 
     def on_battery(self, t: float, volts, pct) -> None:
         """A field the FCU does not report arrives as None and must not

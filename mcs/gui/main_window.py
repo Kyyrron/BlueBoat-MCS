@@ -9,12 +9,18 @@ A real-robot launch is a **run session** (:mod:`mcs.ros.run_session`): the
 RUN box under the left panel starts and stops runs, the toolbar's Launch /
 Stop buttons become Update Mission / Turn Off Connection, and the floating
 ARROW CONTROL box (map, bottom-right) drives the boat from the keyboard.
+
+(2026-12-02, owner order) The weak WiFi link: the floating SIGNAL STRENGTH box (map,
+top-left, real sessions), the weak-link banner and sounds, the red weak-link area of the
+map, and the weak-link return (rules in ``core/link.py``; :meth:`_refresh_link` carries
+out what they decide).
 """
 
 from __future__ import annotations
 
 import logging
 import math
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer
@@ -31,13 +37,18 @@ from PySide6.QtWidgets import (
 
 from mcs.config.settings import AppConfig
 from mcs.core.clock import sim_badge, station_clock
+from mcs.core.link import LinkSample, LinkSupervisor, ReturnInputs
+from mcs.core.link import sample as link_sample
 from mcs.core.pinger_filter import MODE_OFF
 from mcs.core.signals import SignalBus
 from mcs.gui import theme
 from mcs.gui.arrow_box import FloatingArrowBox
 from mcs.gui.bottom_toolbar import BottomToolbar
+from mcs.gui.dialogs.link_help_dialog import LinkHelpDialog
 from mcs.gui.guardian_box import GuardianBox, ask_turn_off_choice
 from mcs.gui.left_panel import LeftPanel
+from mcs.gui.link_alert import AlertSound
+from mcs.gui.link_box import FloatingLinkBox
 from mcs.gui.map.map_view import MapMode, MapView
 from mcs.gui.mission_stats import FloatingStatsBox
 from mcs.gui.replay_box import FloatingReplayBox
@@ -100,6 +111,8 @@ class MainWindow(QMainWindow):
         self.guardian_box = GuardianBox()
         self.left_panel.set_header(self.guardian_box)
         self._guardian_ack_seq = None
+        # (2026-12-02) Apply guardian settings ("?" window): (seq, sent at) until answered.
+        self._guardian_params_pending: tuple[int, float] | None = None
         self.toolbar.set_stop_guard(self._guardian_stop_guard)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -121,6 +134,15 @@ class MainWindow(QMainWindow):
         self.replay_box = FloatingReplayBox(cfg, self.store, self.map_view)
         self.arrow_box = FloatingArrowBox(cfg, self.store, self.commands,
                                           self.map_view)
+        # (2026-12-02) SIGNAL STRENGTH: top-left in a real session (the sea / replay
+        # boxes take that corner only in a simulation / a replay).
+        self.link_box = FloatingLinkBox(cfg.link, self.map_view)
+        self.link_sup = LinkSupervisor(cfg.link)
+        self.link_sound = AlertSound(cfg.link.sound)
+        self.link_sound.prepare()
+        self._link_sample = LinkSample()
+        self._link_hold: tuple[float, float] | None = None   # last hold it placed
+        self.link_help: LinkHelpDialog | None = None            # the box's "?" window
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -249,6 +271,10 @@ class MainWindow(QMainWindow):
             lambda: self.arrow_box.set_active(False, hold=False))
         self.run_session.manual_target_cleared.connect(self._clear_manual_target_ui)
         self.guardian_box.action_requested.connect(self._on_guardian_action)
+        self.link_box.motors_on_clicked.connect(self._on_link_motors_on)
+        self.link_box.take_back_clicked.connect(self._on_link_take_back)
+        self.link_box.help_clicked.connect(self._on_link_help)
+        bus.estop_state_changed.connect(self._on_estop_state_for_link)
         self.arrow_box.engaged.connect(self._on_arrows_engaged)
         self.arrow_box.released.connect(self._on_arrows_released)
 
@@ -265,6 +291,7 @@ class MainWindow(QMainWindow):
 
         self._refresh_floating_boxes()
         self._refresh_guardian()
+        self._refresh_link()
         self._refresh_sim_badge()
 
         # Run session: RUN box + session labels of the toolbar.
@@ -303,6 +330,12 @@ class MainWindow(QMainWindow):
         if not self.replay_box.isHidden() and self.replay_box.pos() != top_left:
             self.replay_box.move(top_left)
             self.replay_box.raise_()
+        # (2026-12-02) SIGNAL STRENGTH: real-robot sessions only.
+        real = self._real_session()
+        self.link_box.setVisible(real)
+        if real and self.link_box.pos() != top_left:
+            self.link_box.move(top_left)
+            self.link_box.raise_()
         m = self.store.mission
         self.toolbar.set_replay_ui(m.replay and m.launch_running)
 
@@ -631,6 +664,12 @@ class MainWindow(QMainWindow):
             self.arrow_box.set_active(False, hold=False)
             self.run_session.end()
             self.store.guardian = None
+            # (2026-12-02) The next session starts with no heartbeat and no return;
+            # the weak-link area stays until Clear Paths.
+            self.store.fcu_heartbeat_t = None
+            self.link_sup.reset()
+            self._link_hold = None
+            self.map_view.hide_link_banner()
 
     # ============================================================ link guardian
     def _real_session(self) -> bool:
@@ -650,6 +689,7 @@ class MainWindow(QMainWindow):
         self.guardian_box.update_view(view, self.store.guardian)
         # Report each answered command once, in the status bar.
         ack = self.store.guardian.ack if self.store.guardian is not None else None
+        self._check_guardian_params(ack)
         if ack and ack.get("seq") != self._guardian_ack_seq:
             self._guardian_ack_seq = ack.get("seq")
             ok = "done" if ack.get("ok") else "FAILED"
@@ -657,6 +697,14 @@ class MainWindow(QMainWindow):
                 f"Guardian {ack.get('cmd')}: {ok} — {ack.get('detail', '')}", 10000)
 
     def _on_guardian_action(self, action: str) -> None:
+        if action in ("reclaim", "off"):
+            # (2026-12-02, owner) Take back control and Turn OFF give the boat back: it
+            # holds where it is (run paused), the motors come back on once MANUAL. The
+            # companion orders the hand-back (LGRD_RTH = 3) first.
+            why = "Take back control" if action == "reclaim" else "guardian turned OFF"
+            now = station_clock().now()
+            for intent in self.link_sup.take_back(now, self._link_inputs(now), why):
+                self._do_link_intent(intent)
         if action == "rearm":
             self.commands.rearm()
             self._status.showMessage(
@@ -692,6 +740,163 @@ class MainWindow(QMainWindow):
                 f"The guardian could not be turned off: {detail}.\n\nNothing was "
                 "terminated. Try again, or choose 'Keep ON' to let the boat come back along its path.")
         self.commands.guardian_off_and_disarm(done)
+
+    # ============================================================ weak WiFi link
+    def _link_inputs(self, now: float) -> ReturnInputs:
+        from mcs.core.guardian import AUTONOMOUS_MODES
+        g, r, ss = self.store.guardian, self.store.robot, self.store.session
+        return ReturnInputs(
+            # Only while the launch runs: once Turn Off Connection terminates it, MAVROS
+            # stops and its silence is not a weak link.
+            real_session=self._real_session() and self.launcher.state == "running",
+            companion_fresh=bool(g is not None and g.fresh(now)),
+            guardian_on=g.guardian_on if g is not None else None,
+            rth_supported=bool(g is not None and g.rth_supported),
+            rth=g.rth if g is not None else None,
+            estop_latched=self.commands.estop_latched,
+            motors_enabled=ss.motors_enabled,
+            fcu_mode=r.fcu_mode,
+            has_position=r.has_odom,
+            armed=bool(r.armed),
+            guardian_in_charge=bool(r.fcu_connected and r.armed
+                                    and r.fcu_mode in AUTONOMOUS_MODES))
+
+    def _refresh_link(self) -> None:
+        """(2026-12-02) Classify the link, step the weak-link supervisor, carry out
+        what it decides, grow the weak-link area, refresh the SIGNAL STRENGTH box."""
+        store, r, ss = self.store, self.store.robot, self.store.session
+        now = station_clock().now()
+        s = link_sample(store.guardian, store.fcu_heartbeat_t, now, self.cfg.link)
+        self._link_sample = s
+        inp = self._link_inputs(now)
+        for intent in self.link_sup.step(now, s, inp):
+            self._do_link_intent(intent)
+        if inp.real_session and s.area_rank and r.lat is not None and r.lon is not None:
+            store.link_area.add(r.lat, r.lon, s.area_rank)
+        ss.link_return = self.link_sup.state if self.link_sup.returning else ""
+        ss.link_motors_held = self.link_sup.motors_held
+        if not self._real_session():
+            return
+        held = self.link_sup.motors_held and not self.link_sup.returning
+        why = ("E-STOP latched: Release E-STOP re-opens the motors"
+               if self.commands.estop_latched else
+               "" if ss.motors_enabled else "the session was launched without motors")
+        status = (self.link_sup.status(now, s, inp) if inp.real_session
+                  else ("off: the session is starting / ending", "off"))
+        take_back = (inp.real_session and self.link_sup.takeover_active(inp),
+                     self.link_sup.offer)
+        self.link_box.update_view(s, status, (held, held and not why, why), take_back)
+
+    def _do_link_intent(self, intent) -> None:
+        kind = intent.kind
+        r = self.store.robot
+        if kind == "alert_low":
+            self.link_sound.play("link_low")
+        elif kind == "alert_return":
+            self.link_sound.play("link_return")
+        elif kind == "alert_good":
+            self.link_sound.play("link_good")
+        elif kind == "banner":
+            self.map_view.show_link_banner(intent.text, intent.level, intent.timeout_s)
+            _LOG.warning("weak link: %s", intent.text)
+        elif kind == "banner_clear":
+            self.map_view.hide_link_banner()
+        elif kind == "hold_here":
+            if r.has_odom:
+                # The normal Manual Target path: crosshair, Continue Original
+                # Mission, a run paused (master_control freezes its path time).
+                self._on_target_clicked(r.x, r.y)
+                self._link_hold = self.store.mission.manual_target
+        elif kind == "disable":
+            self.commands.link_motors_off()
+        elif kind == "enable":
+            ok, why = self.commands.link_motors_on(self.store.session.motors_enabled)
+            if not ok:
+                self.link_sup.motors_held = True
+                self._status.showMessage(f"Motors not re-opened: {why}", 10000)
+        elif kind in ("rth_start", "rth_stop"):
+            self.link_sup.rth_seq = self.commands.send_guardian_command(kind)
+            _LOG.warning("weak link: %s sent (seq %s)", kind, self.link_sup.rth_seq)
+
+    def _on_link_help(self) -> None:
+        """The SIGNAL STRENGTH box's "?": what the boat does, and the link settings."""
+        if self.link_help is None:
+            self.link_help = LinkHelpDialog(
+                self.cfg.link, getattr(self.cfg, "source_path", None), parent=self,
+                guardian_cfg=self.cfg.guardian)
+            self.link_help.settings_applied.connect(self._on_link_settings_applied)
+            self.link_help.guardian_apply_requested.connect(self._on_guardian_params)
+        g = self.store.guardian
+        check = g.check if g is not None and isinstance(g.check, dict) else {}
+        self.link_help.set_boat(check.get("neutral"), check.get("timeout"))
+        self.link_help.load_current()
+        self.link_help.show()
+        self.link_help.raise_()
+        self.link_help.activateWindow()
+
+    def _on_link_settings_applied(self, changed: list) -> None:
+        self.link_sound.enabled = bool(self.cfg.link.sound)
+        if changed:
+            _LOG.warning("weak-link settings changed: %s", ", ".join(
+                f"{n}={getattr(self.cfg.link, n)}" for n in changed))
+
+    def _on_link_take_back(self) -> None:
+        """Take back control (SIGNAL STRENGTH box): one press, as the GUARDIAN box's."""
+        self._on_guardian_action("reclaim")
+
+    def _on_guardian_params(self, neutral_s: float, timeout_s: float) -> None:
+        """Apply guardian settings ("?" window): the companion writes LGRD_NEUTRAL /
+        LGRD_TIMEOUT and reads them back; its ack goes back to the window."""
+        if not self._real_session():
+            self.link_help.show_guardian_result(
+                False, "no real-robot session: the guardian companion is not running.")
+            return
+        seq = self.commands.send_guardian_command(
+            "guardian_params", neutral=float(neutral_s), timeout=float(timeout_s))
+        if seq is None:
+            self.link_help.show_guardian_result(False, "not sent (ROS layer not running).")
+            return
+        self._guardian_params_pending = (seq, time.monotonic())
+
+    def _check_guardian_params(self, ack: dict | None) -> None:
+        pending = self._guardian_params_pending
+        if pending is None or self.link_help is None:
+            return
+        seq, t0 = pending
+        if ack and ack.get("seq") == seq:
+            self._guardian_params_pending = None
+            self.link_help.show_guardian_result(bool(ack.get("ok")),
+                                                str(ack.get("detail") or ""))
+        elif time.monotonic() - t0 > 30.0:
+            self._guardian_params_pending = None
+            self.link_help.show_guardian_result(
+                False, "no answer from the guardian companion in 30 s (the boat's link, "
+                "or an older guardian.py without this command).")
+
+    def _on_link_motors_on(self) -> None:
+        """Motors back ON (SIGNAL STRENGTH box): re-open the gate a cancelled or
+        unconfirmed return left closed. The hold target it placed is moved to the boat
+        first, so the boat never drives back to where the return began."""
+        r, ss = self.store.robot, self.store.session
+        if (r.has_odom and self._link_hold is not None
+                and self.store.mission.manual_target == self._link_hold):
+            self._on_target_clicked(r.x, r.y)
+            self._link_hold = self.store.mission.manual_target
+        ok, why = self.commands.link_motors_on(ss.motors_enabled)
+        if ok:
+            self.link_sup.motors_on()
+            self._status.showMessage(
+                "Motors back ON — the boat keeps station on its Manual Target "
+                f"('{self.toolbar.continue_button.text()}' to go on).", 8000)
+        else:
+            self._status.showMessage(f"Motors not re-opened: {why}", 8000)
+
+    def _on_estop_state_for_link(self, state: str) -> None:
+        if state == "estop":
+            for intent in self.link_sup.cancel(station_clock().now(), "E-STOP"):
+                self._do_link_intent(intent)
+        elif state == "estop-released":
+            self.link_sup.motors_released()
 
     # ===================================================== unconfirmed 'default'
     def _on_shutdown_unconfirmed(self, reason: str) -> None:
@@ -833,8 +1038,11 @@ class MainWindow(QMainWindow):
 
     def _on_clear_paths(self) -> None:
         self.store.clear_tracks()
+        # (2026-12-02) The weak-link area cannot be hidden; Clear Paths empties it.
+        self.store.link_area.clear()
         self.map_view.refresh()
-        self._status.showMessage("Robot and pinger trails (and raw fixes) cleared.", 4000)
+        self._status.showMessage(
+            "Robot and pinger trails (and raw fixes) and the weak-link area cleared.", 4000)
 
     def _on_measure_mode(self, on: bool) -> None:
         if on and self.toolbar.manual_button.isChecked():

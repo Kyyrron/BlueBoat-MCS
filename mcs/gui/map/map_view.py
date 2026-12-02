@@ -64,6 +64,7 @@ from mcs.gui.map.map_items import (
     CrosshairItem,
     EllipseItem,
     FixPointsItem,
+    LinkAreaItem,
     MarkerItem,
     MissionPathItem,
     PolylineItem,
@@ -77,6 +78,14 @@ from mcs.gui.map.map_items import (
 )
 from mcs.gui.map.tile_layer import TileLayer
 from mcs.models.store import DataStore
+
+
+class _ClickToHideLabel(QLabel):
+    """(2026-12-02) The weak-link banner: non-modal, a click hides it."""
+
+    def mousePressEvent(self, event) -> None:
+        self.hide()
+        event.accept()
 
 
 class MapMode(Enum):
@@ -154,10 +163,14 @@ class MapView(QGraphicsView):
         self.safety_end = MarkerItem(theme.C_SAFETY, 5.0, "LOITER", z=41)
         # (2026-11-26) The link guardian's Home: where a trail retrace ends (LOITER).
         self.guardian_home = MarkerItem(theme.C_GUARDIAN_HOME, 5.0, "Guardian Home", z=44)
+        # (2026-12-02) Where the WiFi link was low (store.link_area, lat/lon cells):
+        # always drawn once the map is anchored; only Clear Paths empties it.
+        self.link_area = LinkAreaItem()
         for item in (self.safety_path, self.safety_points, self.safety_end,
-                     self.guardian_home):
+                     self.guardian_home, self.link_area):
             self._scene.addItem(item)
             item.setVisible(False)
+        self._link_area_key = None
         # Change keys of the overlays rebuilt only when their input changes.
         self._safety_drawn = None
         self._filtered_track_key = None
@@ -230,6 +243,18 @@ class MapView(QGraphicsView):
         self._banner_timer.setSingleShot(True)
         self._banner_timer.timeout.connect(self._banner.hide)
         self._reached_announced = False
+
+        # (2026-12-02) The weak-link banner (warnings and the weak-link return), under
+        # the "waiting for GPS" / "Manual Target Reached" line; a click hides it.
+        self.link_banner = _ClickToHideLabel("", self)
+        self.link_banner.setWordWrap(True)
+        self.link_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.link_banner.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.link_banner.setToolTip("Click to hide")
+        self.link_banner.hide()
+        self._link_banner_timer = QTimer(self)
+        self._link_banner_timer.setSingleShot(True)
+        self._link_banner_timer.timeout.connect(self.link_banner.hide)
 
         # The pinger legend (bottom-left, above the scale bar).
         self.legend = PingerLegend(self)
@@ -409,6 +434,58 @@ class MapView(QGraphicsView):
             e, n = latlon_to_local_en(point[0], point[1], fit.lat0, fit.lon0)
             self.guardian_home.set_world_pos(float(e), float(n))
 
+    def _refresh_link_area(self, store) -> None:
+        """(2026-12-02) The weak-link area, projected from lat/lon; rebuilt only when
+        its cells or the map's anchor change."""
+        area = store.link_area
+        fit = store.geo.fit
+        show = bool(fit is not None and area.cells)
+        self.link_area.setVisible(show)
+        if not show:
+            return
+        key = (area.version, fit.lat0, fit.lon0)
+        if key == self._link_area_key:
+            return
+        rects = []
+        for lat_s, lon_w, lat_n, lon_e, rank in area.cells_latlon():
+            x0, y0 = latlon_to_local_en(lat_s, lon_w, fit.lat0, fit.lon0)
+            x1, y1 = latlon_to_local_en(lat_n, lon_e, fit.lat0, fit.lon0)
+            rects.append((float(x0), float(y0), float(x1), float(y1), rank))
+        self.link_area.set_cells(rects)
+        self._link_area_key = key
+
+    # ---------------------------------------------------------- weak-link banner
+    def show_link_banner(self, text: str, level: str = "err", timeout_s: float = 0.0) -> None:
+        """(2026-12-02) Show the weak-link banner: big, top-centre, non-modal; it stays
+        ``timeout_s`` (0 = until replaced, clicked or hidden)."""
+        bg = {"err": theme.ERR, "warn": theme.WARN, "ok": theme.OK}.get(level, theme.ERR)
+        fg = "white" if level == "err" else "black"
+        self.link_banner.setStyleSheet(
+            f"background: {bg}; color: {fg}; font-weight: bold; font-size: 16px;"
+            "padding: 10px 18px; border-radius: 6px; border: 2px solid black;")
+        self.link_banner.setText(text)
+        self._place_link_banner()
+        self.link_banner.show()
+        self.link_banner.raise_()
+        if timeout_s > 0:
+            self._link_banner_timer.start(int(timeout_s * 1000))
+        else:
+            self._link_banner_timer.stop()
+
+    def hide_link_banner(self) -> None:
+        self._link_banner_timer.stop()
+        self.link_banner.hide()
+
+    def _place_link_banner(self) -> None:
+        if self.link_banner.isHidden() and not self.link_banner.text():
+            return
+        width = max(240, min(720, int(self.width() * 0.7)))
+        self.link_banner.setFixedWidth(width)
+        self.link_banner.adjustSize()
+        x, y = (self.width() - width) // 2, 56
+        if self.link_banner.pos() != QPointF(x, y).toPoint():
+            self.link_banner.move(x, y)
+
     def _scene_points(self, xy) -> np.ndarray:
         fit = self._store.geo.fit
         if fit is None or len(xy) == 0:
@@ -452,9 +529,10 @@ class MapView(QGraphicsView):
                          self.pinger_ellipse, self.pinger_fixes,
                          self.manual_marker, self.click_marker,
                          self.safety_path, self.safety_points, self.safety_end,
-                         self.guardian_home):
+                         self.guardian_home, self.link_area):
                 item.setVisible(False)
             self.legend.hide()
+            self._place_link_banner()
             self.tiles.update_view(
                 None,
                 self.mapToScene(self.viewport().rect()).boundingRect(),
@@ -544,6 +622,8 @@ class MapView(QGraphicsView):
                                      and store.mission_path is not None)
         self._refresh_safety_path(store)
         self._refresh_guardian_home(store)
+        self._refresh_link_area(store)
+        self._place_link_banner()
 
         target = store.active_target_world()
         if target is not None and robot.has_odom:

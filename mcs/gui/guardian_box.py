@@ -23,9 +23,9 @@ Buttons — each enabled only when it can act, its tooltip saying why not:
 * **Turn OFF / Turn ON** — the session flag (ON by default);
 * **Arm again** — ``rearm``: robot_interface re-arms the autopilot (needed after
   an E-STOP or a failed arm at connection; the script arms by itself anyway);
-* **Take back control** — fallback, if the boat stays under guardian control
-  once the link is back: HOLD, thrusters back to the station, MANUAL (an active
-  run then goes on);
+* **Take back control** — one press (2026-12-02: the guardian no longer hands back
+  by itself): HOLD, thrusters back to the station, MANUAL; the boat holds where it
+  is, the run paused, the motors back on;
 * **Set Home** (2026-11-26) — the Guardian Home becomes the boat's position now:
   the trail restarts there, so a link loss brings the boat back along its path to
   exactly this point, where it holds (LOITER). A loaded safety way back still wins
@@ -140,26 +140,19 @@ class GuardianBox(CollapsibleSection):
         answer = QMessageBox.question(
             self, "Apply ArduPilot settings",
             "Write the recommended failsafe parameters on the autopilot "
-            "(SCR_ENABLE=1, FS_GCS_ENABLE=1, FS_ACTION=1 RTL, FS_GCS_TIMEOUT=20, "
-            "FS_THR_ENABLE=0, LGRD_TIMEOUT=15)?\n\nIf scripting was off, restart the autopilot "
-            "afterwards (BlueOS > Autopilot Firmware > Restart).",
+            "(SCR_ENABLE=1, FS_GCS_ENABLE=1, FS_ACTION=1 RTL, FS_GCS_TIMEOUT above the "
+            "takeover, FS_THR_ENABLE=0, LGRD_TIMEOUT / LGRD_NEUTRAL as chosen on this "
+            "laptop, 15 s / 7 s by default)?\n\nIf scripting was off, "
+            "restart the autopilot afterwards (BlueOS > Autopilot Firmware > Restart).",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:
             self.action_requested.emit("setup")
 
     def _on_reclaim(self) -> None:
-        answer = QMessageBox.question(
-            self, "Take back control",
-            "The guardian normally does this by itself when the link is back.\n\n"
-            "The boat stops (HOLD), the thrusters return to the station's "
-            "mapping, then MANUAL: the station drives again (it stays armed) and "
-            "an active run goes on.\n\n"
-            "Take back control now?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes)
-        if answer == QMessageBox.StandardButton.Yes:
-            self.action_requested.emit("reclaim")
+        # (2026-12-02, owner) One press: since then the guardian never hands back by
+        # itself, so this is the normal way control comes back.
+        self.action_requested.emit("reclaim")
 
     def _on_set_home(self) -> None:
         answer = QMessageBox.question(
@@ -229,8 +222,8 @@ class GuardianBox(CollapsibleSection):
                     "Guardian Home = the boat's position now: a link loss brings the "
                     "boat back along its path to this point, where it holds (LOITER).")
         self._apply(self.reclaim_button, view.reclaim,
-                    "Fallback if the guardian has not handed control back by itself: "
-                    "HOLD, thrusters back to the station, MANUAL (an active run goes on).")
+                    "One press: the guardian gives the boat back (HOLD, thrusters back to "
+                    "the station, MANUAL); it holds where it is, the run stays paused.")
 
 
 def ask_turn_off_choice(parent: QWidget, exiting: bool) -> str:

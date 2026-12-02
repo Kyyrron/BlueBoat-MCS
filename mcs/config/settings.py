@@ -13,6 +13,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -294,6 +296,61 @@ class GuardianConfig:
     # After 'default' is confirmed with the guardian OFF: how long to wait for
     # /mavros/state to report MANUAL (the 'manual' token) before terminating.
     manual_confirm_timeout_s: float = 4.0
+    # (2026-12-02) The boat's own delays (the script's LGRD_NEUTRAL / LGRD_TIMEOUT), as
+    # chosen on this laptop (the SIGNAL STRENGTH box's "?" window: Apply guardian
+    # settings). The companion's Check compares with them and Apply settings writes them.
+    neutral_s: float = 7.0
+    timeout_s: float = 15.0
+
+
+@dataclass
+class LinkConfig:
+    """Weak-link alarm and return (owner order, 2026-12-02), real-robot sessions only.
+
+    The guardian companion (``guardian.py watch``) reads the boat's WiFi signal from the
+    Base Station's router (MikroTik, RouterOS API) and reports it raw in
+    ``/link_guardian/status`` ("link"); the station classifies it with the thresholds
+    below (the owner's POC ``link_monitor.py`` rule of thumb, not yet checked on the boat:
+    tune them here, in ``config.json`` ``"link": {...}``), draws the SIGNAL STRENGTH box,
+    the red weak-link area of the map, alarms, and orders the weak-link return.
+
+    ``router_password`` is never in the repository: put it in
+    ``~/.config/blueboat_mcs/config.json`` (``"link": {"router_password": "..."}``). It
+    reaches the companion in its environment, never on a command line. (``save()`` would
+    write it back in plain text; nothing in the station calls it.)"""
+
+    enabled: bool = True
+    router_host: str = "192.168.2.3"      # Base Station WiFi router; "" = not polled
+    router_port: int = 8728               # RouterOS API (plain)
+    router_user: str = "admin"
+    router_password: str = ""
+    boat_mac: str = ""                    # the boat radio's MAC, if several stations
+    poll_s: float = 1.0
+    # Levels: GOOD >= good_dbm | FAIR >= fair_dbm | WEAK >= bad_dbm | BAD below.
+    good_dbm: float = -65.0
+    fair_dbm: float = -75.0
+    bad_dbm: float = -82.0
+    # The autopilot's heartbeat (/mavros/state, connected) older than this = silent:
+    # low (the POC's "SILENT"); never a reason for a return (a full loss: the guardian's).
+    hb_silent_s: float = 3.0
+    # A router reading older than this (the companion's age_s) counts as no data.
+    reading_fresh_s: float = 4.0
+    # Weak-link return: this long continuously BAD (measured, the boat still heard) ->
+    # the guardian brings the boat home; the link fine (heartbeat, not WEAK) this long
+    # -> warning + Take back control offered (2026-12-02: never handed back alone).
+    auto_return: bool = True
+    trigger_s: float = 5.0
+    release_s: float = 5.0
+    # rth_start re-sent at most this often while it has not been answered.
+    retry_s: float = 2.0
+    # After Take back control: wait this long for the script's hand-back (MANUAL)
+    # before the banner asks to press it again.
+    handback_timeout_s: float = 15.0
+    # A new low-link episode alarms (banner + sound) after this long not low.
+    alert_rearm_s: float = 30.0
+    sound: bool = True
+    # The weak-link area: square cells of this side (metres), worst level kept.
+    area_cell_m: float = 3.0
 
 
 @dataclass
@@ -507,6 +564,7 @@ class AppConfig:
     arrows: ArrowConfig = field(default_factory=ArrowConfig)
     replay: ReplayConfig = field(default_factory=ReplayConfig)
     guardian: GuardianConfig = field(default_factory=GuardianConfig)
+    link: LinkConfig = field(default_factory=LinkConfig)
     perception: PerceptionConfig = field(default_factory=PerceptionConfig)
     sim_speed: SimSpeedConfig = field(default_factory=SimSpeedConfig)
     pinger: PingerConfig = field(default_factory=PingerConfig)
@@ -534,12 +592,41 @@ class AppConfig:
                 _LOG.info("Loaded configuration overrides from %s", path)
             except (json.JSONDecodeError, OSError) as exc:
                 _LOG.warning("Could not read config %s: %s — using defaults", path, exc)
+        # (2026-12-02) Where a settings window saves to (``save_section``); not a field,
+        # so ``save()`` / ``asdict`` never see it. ``AppConfig()`` alone has none.
+        cfg.source_path = path
         return cfg
 
     def save(self, path: Path | None = None) -> None:
         path = path or DEFAULT_CONFIG_FILE
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(dataclasses.asdict(self), indent=2))
+
+
+def save_section(section: str, values: dict[str, Any], path: Path) -> None:
+    """(2026-12-02) Write ``values`` into the ``section`` of the JSON override file at
+    ``path`` and keep everything else in it (other sections, other keys of the section,
+    the router password). A file that does not parse is never overwritten (raises
+    ``ValueError``); the file keeps its permissions; written atomically."""
+    data: dict[str, Any] = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path} does not parse ({exc}); not overwritten") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} is not a JSON object; not overwritten")
+    sec = data.get(section)
+    if not isinstance(sec, dict):
+        sec = {}
+    sec.update(values)
+    data[section] = sec
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    if path.exists():
+        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+    os.replace(tmp, path)
 
 
 def _merge_dataclass(obj: Any, overrides: dict[str, Any]) -> None:

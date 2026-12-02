@@ -306,6 +306,13 @@ class RunSession(QObject):
             refusal = s.pinger_filter.refusal()
             reasons.append("pinger filter configuration not applied yet"
                            + (f" — refused: {refusal}" if refusal else ""))
+        # (2026-12-02) The weak-link return: never start a run under it, nor with the
+        # motor gate it closed still shut.
+        if ss.link_return:
+            reasons.append("weak-link return in progress")
+        elif ss.link_motors_held:
+            reasons.append("motors held after a weak-link return — Motors back ON "
+                           "(SIGNAL STRENGTH box)")
         if self._commands.estop_latched:
             reasons.append("E-STOP latched — Release E-STOP first")
         elif not s.robot.controller_ready:

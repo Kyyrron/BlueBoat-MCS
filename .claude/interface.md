@@ -30,7 +30,7 @@ Subscriptions use the default reliable depth-10 profile unless stated.
 | `/blueboat/param_mode` | `std_msgs/String` | `param_set` | `'default'` / `'override'` / `''` (alive, no mode). **Heartbeated 1 Hz**, so shutdown requires a *transition* (N1). |
 | `/blueboat/run_state` | String JSON | `master_control` (session) | `{seq, ok, detail, state: idle\|loading\|running\|error, controller_type, use_pinger, note, mission, run, npy}` + (2026-11-24) `pinger_mode, pinger_source, has_path, tau, path_complete`, answers each command's `seq`, heartbeated 1 Hz. **The truth about whether a run is active.** `_config_applied` also requires `pinger_mode` (absent = an older stack: off / follow only) and, when present, `has_path` and `path_source == "mission"`; `path_complete` during a run → RUN box "Path complete — holding final pose". |
 | `/blueboat/run_log` | String JSON | `robot_interface` (session) | `{run, logging, csv, layout, bag_enabled, bag_recording, bag}` (`layout` `no_pinger` / `pinger` / since 2026-11-24 `pinger_log`), 1 Hz. A run whose CSV is not confirmed within 3 s is flagged; same for its ros2bag. No `bag_*` keys from an older control stack → "—". |
-| `/link_guardian/status` | String JSON | `guardian.py watch` (real sessions) | 1 Hz: `{connected, armed, mode, want_on, guardian_on, check, home, run_running, messages, busy, ack}` (`home` = the Guardian Home since 2026-11-26) + (2026-11-25) `safety: {state: none\|loading\|ready\|failed, n, run, detail}` → `GuardianReadout`; stale after 4 s. |
+| `/link_guardian/status` | String JSON | `guardian.py watch` (real sessions) | 1 Hz: `{connected, armed, mode, want_on, guardian_on, check, home, run_running, messages, busy, ack}` (`home` = the Guardian Home since 2026-11-26) + (2026-11-25) `safety: {state: none\|loading\|ready\|failed, n, run, detail}` + (2026-12-02) `link: {state, dbm, clients, mac, warning, detail, age_s, hb_age}` (the Base Station router's view of the boat's WiFi, raw) and `rth: {state: idle\|starting\|returning\|stopping\|refused\|failed, detail, seq, want}` (the weak-link return), `check.rth` → `GuardianReadout`; stale after 4 s. |
 | `/sim/sea_state` | String JSON | `sea_state_node` (sim) | **TRANSIENT_LOCAL depth 1** → `SeaReadout` (SEA STATE box). |
 | `/replay/state` | String JSON | `bag_replay` (replay) | **TRANSIENT_LOCAL depth 1**, 2 Hz → `ReplayReadout` (REPLAY box). |
 
@@ -38,11 +38,11 @@ Subscriptions use the default reliable depth-10 profile unless stated.
 
 | Topic | Type | Consumer | Contract |
 |---|---|---|---|
-| `/blueboat/input_str` | `std_msgs/String` | `robot_interface` | Tokens: `enable`, `disable`, `default`, `override`, `stop`, `arm`, `disarm`, `rearm`, `manual`, `move <l> <r> <s>`; anything else falls through to the move handler, empty is ignored. The station sends `default` / `override` (mode toggle, N1), `stop` (both E-STOPs), `enable` (**Release E-STOP**, the only token that clears the latch — it also re-opens the motor gate, so only offered in a session launched with motors enabled), `rearm` (GUARDIAN **Arm again**), `disarm` (turn-off choice), `manual` (N1, after *Guardian OFF*). |
+| `/blueboat/input_str` | `std_msgs/String` | `robot_interface` | Tokens: `enable`, `disable`, `default`, `override`, `stop`, `arm`, `disarm`, `rearm`, `manual`, `move <l> <r> <s>`; anything else falls through to the move handler, empty is ignored. The station sends `default` / `override` (mode toggle, N1), `stop` (both E-STOPs), `enable` (**Release E-STOP**, the only token that clears the latch — it also re-opens the motor gate, so only offered in a session launched with motors enabled), `rearm` (GUARDIAN **Arm again**), `disarm` (turn-off choice), `manual` (N1, after *Guardian OFF*), (2026-12-02) `disable` (a weak-link return starts) and `enable` (control back after Take back control / a refusal, or **Motors back ON**; never with the E-STOP latched or in a session launched without motors). |
 | `/blueboat/manual_target` | `Float32MultiArray` | `master_control` | `[x, y]` **world frame**. `[0, 0]` is the resume sentinel (N2). Turning arrow control off publishes the boat's position (hold where released). |
 | `/blueboat/run_command` | String JSON | `master_control` (session), `pinger_estimator` (its pinger block) | `{"cmd": "configure", controller_type, use_pinger, pinger_mode, has_path, path_source: "mission", pinger_source, pinger_filter: {preset, params}, note, mission, seq}` (2026-11-24: `use_pinger` = follow, kept for an older stack; `has_path` false for a run without a path (off or log); the full parameter set, `preset` `custom` when edited). Re-sent until acknowledged, and — pinger mode not off — until the estimator's `filter_config` echoes its `seq` (`RunSession._filter_timer`, the same 5 tries, between runs, after an MPC build) / `{"cmd": "start"\|"stop", seq}` (sent once). |
 | `/blueboat/arrow_thrust` | `Float32MultiArray` | `master_control` (every mode) | `[right, left]` N at 20 Hz while ARROW CONTROL is on (`[0, 0]` with no key), `[]` releases. Overrides every branch and pauses a run; `master_control`'s dead-man (`arrow_timeout` 0.5 s) zeroes a gap and stays engaged. No `command_sent` per tick. |
-| `/link_guardian/command` | String JSON | `guardian.py watch` | `{"cmd": "on"\|"off"\|"check"\|"setup"\|"reclaim"\|"set_home", "seq": n}` (`set_home` 2026-11-26), answered in the status `ack`. (2026-11-25) `{"cmd": "safety_load", "points": [[lat, lon], ...], "run": name, "seq"}` at START RUN of a GPS-anchored path with a safety way back, `{"cmd": "safety_clear", "seq"}` at STOP RUN (`RunSession`). |
+| `/link_guardian/command` | String JSON | `guardian.py watch` | `{"cmd": "on"\|"off"\|"check"\|"setup"\|"reclaim"\|"set_home", "seq": n}` (`set_home` 2026-11-26), answered in the status `ack`. (2026-11-25) `{"cmd": "safety_load", "points": [[lat, lon], ...], "run": name, "seq"}` at START RUN of a GPS-anchored path with a safety way back, `{"cmd": "safety_clear", "seq"}` at STOP RUN (`RunSession`). (2026-12-02) `{"cmd": "rth_start"\|"rth_stop", "seq"}`: the weak-link return / the hand-back order at an E-STOP (`MainWindow._refresh_link`, rules `core/link.py`), answered in the status `rth`. `{"cmd": "guardian_params", "neutral", "timeout", "seq"}`: the "?" window's Apply guardian settings, answered in `ack`. |
 | `/sim/sea_state/command` | String JSON | `sea_state_node` | `SeaChoice.command_json()` from "Change sea state…". |
 | `/replay/command` | String JSON | `bag_replay` | `{"cmd": "pause"\|"resume"}` / `{"cmd": "rate", "rate": x}`. |
 
@@ -128,12 +128,13 @@ yaw-moment blocks. "None" (default) = unchanged. The SEA STATE box's Status row 
 
 **Link guardian (real-robot sessions).** An ArduPilot Lua script (superproject
 `link_guardian/`): after `LGRD_TIMEOUT` (15 s) of laptop silence it retraces the boat's trail,
-and on the first laptop heartbeat hands control back (HOLD → servo mapping → MANUAL), so the
-run goes on. **ON by default**: `robot_interface` arms the autopilot at connection before
+and (since 2026-12-02, owner) keeps driving home until the operator's **Take back control**
+(`reclaim` → `LGRD_RTH = 3`: HOLD → servo mapping → MANUAL; the station holds the boat, the run
+paused) or Turn OFF; until 2026-12-02 it handed back at the first laptop heartbeat. **ON by default**: `robot_interface` arms the autopilot at connection before
 override, and the station starts `guardian.py watch` (sets `LGRD_ON`, reports the Guardian
 Home, serves the GUARDIAN box, top of the left column; rules in Qt-free
 `core/guardian.py::summarize`). Buttons Check / Apply settings / Turn OFF-ON / Arm again /
-Set Home / Take back control (a fallback, not gated on the run), each enabled only when it can act.
+Set Home / Take back control (one press since 2026-12-02, not gated on the run), each enabled only when it can act.
 **Guardian Home** (2026-11-26, owner order): where a trail retrace ends (LOITER) — where the
 guardian came ON, or the boat's position at the last **Set Home** (`set_home`: the script
 restarts its trail there; gated on guardian ON, `check.set_home`, not under guardian control; no
@@ -154,6 +155,41 @@ state line say which route a link loss would use; the map draws it like the desi
 `safety_way_back`, ON by default) from `SessionState.safety_way_back` during the run, else
 `SessionState.planned_safety_way_back` (`RunSession.plan_safety_way_back`: the next run's
 GPS-anchored path at `begin` / Update Mission, a Gazebo launch's anchored path; cleared at idle).
+
+**Weak WiFi link (2026-12-02, owner order).** `guardian.py watch` also reads the boat's WiFi
+signal from the Base Station router (`link_guardian/laptop/link_radio.py`; settings and password
+from `LinkConfig` in its **environment**, `launch_manager.guardian_env`, never on its command
+line, which stays the pinned one). The station classifies it in Qt-free `core/link.py`
+(`sample`: GOOD ≥ −65 dBm, FAIR ≥ −75, WEAK ≥ −82, BAD below, NO BOAT and the autopilot
+heartbeat — `DataStore.fcu_heartbeat_t`, `/mavros/state` with `connected` — silent > 3 s are low
+(warning, area) but never a return, NO DATA never weak) and draws the floating **SIGNAL STRENGTH** box (`gui/link_box.py`, top-left, real
+sessions only), the weak-link banner (`MapView.show_link_banner`, non-modal, click hides) with
+sounds (`gui/link_alert.py`, generated WAVs, QtMultimedia guarded), and the **weak-link area**
+(`DataStore.link_area`, lat/lon cells, `MapView.link_area`; no layer key: only Clear Paths
+empties it). `LinkSupervisor` (same module) decides the **weak-link return**: 5 s of a measured
+BAD signal (the heartbeat here; a full loss — heartbeat silent, NO BOAT — only warns: owner,
+2026-12-02) with the guardian ON, the boat armed, the script's `LGRD_RTH` (`check.rth`), no
+E-STOP → hold Manual Target at the boat (the run pauses), `disable`, `rth_start` (re-sent every
+2 s while the boat hears us and the companion has not reported it). The guardian then drives
+home **until Take back control**: once the link is fine (`LinkSample.fine`: heartbeat, GOOD /
+FAIR / NO DATA) for 5 s the supervisor offers it (banner, `link_good` sound, the box's **Take
+back control** highlighted), also after a link-loss takeover (`ReturnInputs.guardian_in_charge`).
+One press (`LinkSupervisor.take_back`, from the SIGNAL STRENGTH or the GUARDIAN box, no
+question; Turn OFF too): hold at the boat, `reclaim`, then `enable` once `/mavros/state` reads
+MANUAL (≤ 15 s, else the operator is told). An E-STOP cancels a return (`rth_stop` = the
+hand-back order; motors stay held, **Motors back ON**); armed again after 5 s good. START RUN blockers
+while `SessionState.link_return` / `link_motors_held`. Thresholds and timers: `LinkConfig`
+(`"link"` in `config.json`). Smoke block `link ok`. (2026-12-02) The box's **?** opens
+`gui/dialogs/link_help_dialog.py` (non-modal): the behaviour summary
+(`core/link.behaviour_summary`, live values; the autopilot's `LGRD_NEUTRAL` / `LGRD_TIMEOUT`
+from the companion's `check.neutral` / `check.timeout`) and the laptop-side settings
+(`core/link.SETTINGS`, `validate_settings`, `apply_settings`: act at the next tick) and the boat's
+two delays (**Apply guardian settings**: confirmation, `guardian_params`, the ack shown; written,
+`GuardianConfig.neutral_s` / `timeout_s`, saved in `"guardian"`, passed to the companion as
+`BLUEBOAT_GUARDIAN` by `launch_manager.guardian_env`), saved by
+`config/settings.save_section("link", …)` into the file `AppConfig.load` read
+(`cfg.source_path`, not a field: `save()` and `asdict` never see it; `AppConfig()` alone has
+none, so nothing is written). A refused return gives control back at once (hold, `enable`).
 
 **BlueBoat-Perception.** Started with every real-robot launch and every personalized-world
 launch, best effort; the station subscribes to none of its topics and imports nothing from it

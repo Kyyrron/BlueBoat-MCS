@@ -33,7 +33,8 @@ ros2 topic pub --once /blueboat/input_str std_msgs/msg/String "data: default"
 window offscreen, drives synthetic telemetry through the `SignalBus`, prints one `… ok`
 checkpoint per block (block names say what each pins — N1/N1b `safe shutdown ok`, N2
 `sentinel ok`, N2b `placement ok`, N2c `arrow ok`, N4 `pinger anchor ok`, N8/N8b
-`deploy guard ok` / `launch dialog sim-gps ok`, the run session, replay, guardian, perception,
+`deploy guard ok` / `launch dialog sim-gps ok`, the run session, replay, guardian, (2026-12-02)
+`link ok` (the weak-link levels, area, return and its "?" window), perception,
 `helpers ok` for the shared helpers) and aborts on the first failed assertion; success ends
 with `SMOKE TEST PASSED`. **Environment it needs** (else it aborts at the first such block,
 not a regression): the `sea state ok` timeline asserts need the simulator's installed

@@ -17,6 +17,7 @@ to start and stop the process tree.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -434,6 +435,26 @@ def guardian_command(cfg, params: LaunchParameters) -> list[str] | None:
     return [sys.executable, "-u", str(script), "watch"]
 
 
+def guardian_env(cfg) -> dict[str, str]:
+    """(2026-12-02) The guardian companion's extra environment: the Base Station
+    router it reads the WiFi link from (``link_radio.py``). ``BLUEBOAT_LINK`` = JSON
+    ``{enabled, host, port, user, poll_s, boat_mac}``, ``BLUEBOAT_BS_PASSWORD`` = the
+    router password. In the environment, never on the command line: the launch console
+    echoes the command, and the argv stays the one ``guardian_command`` pins. ``cfg``
+    is the ``AppConfig``. Qt-free so the smoke test can pin it. Also (2026-12-02)
+    ``BLUEBOAT_GUARDIAN`` = JSON ``{neutral_s, timeout_s}``: the boat's delays chosen on
+    this laptop, the reference of the companion's Check and Apply settings."""
+    link = cfg.link
+    settings = {"enabled": bool(link.enabled), "host": str(link.router_host),
+                "port": int(link.router_port), "user": str(link.router_user),
+                "poll_s": float(link.poll_s), "boat_mac": str(link.boat_mac)}
+    delays = {"neutral_s": float(cfg.guardian.neutral_s),
+              "timeout_s": float(cfg.guardian.timeout_s)}
+    return {"BLUEBOAT_LINK": json.dumps(settings),
+            "BLUEBOAT_BS_PASSWORD": str(link.router_password),
+            "BLUEBOAT_GUARDIAN": json.dumps(delays)}
+
+
 def perception_dataset_name(params: LaunchParameters, now: float | None = None) -> str:
     """``<YYYY_MM_DD-HH_MM_SS>-<note>``: the dataset folder of a
     dataset-creation run (local launch time; the note as the run's log
@@ -592,7 +613,8 @@ class LaunchManager(QObject):
                               "mission continues without sea state")
         guardian = guardian_command(self._cfg, params)
         self._start_companion("guardian", guardian, launch_cwd,
-                              "the link guardian is NOT supervised from the station")
+                              "the link guardian is NOT supervised from the station",
+                              env=guardian_env(self._cfg))
         if (guardian is None and not params.simulation and not params.replay_bag
                 and self._cfg.guardian.enabled):
             self._bus.launch_output.emit(
@@ -626,15 +648,17 @@ class LaunchManager(QObject):
                               "no detections will reach the GCS map")
 
     def _start_companion(self, tag: str, cmd: list[str] | None, cwd: Path,
-                         consequence: str) -> None:
-        """Best effort: a companion never aborts a mission."""
+                         consequence: str, env: dict[str, str] | None = None) -> None:
+        """Best effort: a companion never aborts a mission. ``env``: extra
+        environment variables (never echoed: they may hold a password)."""
         if cmd is None:
             return
         self._bus.launch_output.emit("$ " + " ".join(cmd) + f"   [{tag}]")
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                cwd=str(cwd), start_new_session=True)
+                cwd=str(cwd), start_new_session=True,
+                env={**os.environ, **env} if env else None)
         except OSError as exc:
             self._bus.launch_output.emit(
                 f"[{tag}] companion launch failed ({exc}); {consequence}")

@@ -335,6 +335,32 @@ class CommandCenter(QObject):
         if node is not None:
             node.publish_input_str("rearm")
 
+    # (2026-12-02) The weak-link return (core/link.py) holds the thrusters at neutral
+    # while the guardian drives the boat home: in GUIDED, RC throttle would nudge the
+    # autopilot's speed. 'disable' closes robot_interface's motor gate (1500/1500 in
+    # override, no disarm, no latch); 'enable' re-opens it - and clears an E-STOP
+    # latch, so it is refused while one is latched or in a session launched without
+    # motors (it would turn them on).
+    def link_motors_off(self) -> bool:
+        node = self._node()
+        if node is None:
+            return False
+        _LOG.warning("Weak-link return: publishing 'disable' (motor gate closed)")
+        node.publish_input_str("disable")
+        return True
+
+    def link_motors_on(self, motors_enabled: bool) -> tuple[bool, str]:
+        if self._estop_latched:
+            return False, "E-STOP latched: Release E-STOP re-opens the motors"
+        if not motors_enabled:
+            return False, "the session was launched without motors"
+        node = self._node()
+        if node is None:
+            return False, "ROS layer not running"
+        _LOG.warning("Weak-link return over: publishing 'enable' (motor gate open)")
+        node.publish_input_str("enable")
+        return True, ""
+
     def guardian_off_and_disarm(self, done: Callable[[bool, str], None]) -> None:
         """Turn Off Connection / exit, "turn the guardian off first".
 

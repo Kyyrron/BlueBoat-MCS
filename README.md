@@ -30,6 +30,12 @@ first.
   with the arrow keys.
 - **Stop safely**: two emergency-stop buttons, and a stop sequence that hands the motors back to
   their normal mapping before closing anything.
+- **Watch the WiFi link** (real boat): the **SIGNAL STRENGTH** box shows the boat's signal as the
+  Base Station router sees it (GOOD / FAIR / WEAK - risky / BAD - loss likely), warns with a banner
+  and a sound, paints where the link was weak on the map, and has the link guardian bring the boat
+  home after 5 s of a BAD signal. Once the link is fine again you get the boat back with one press
+  of **Take back control**. Its **?** sums up everything the boat does when the link weakens or
+  breaks, and edits the thresholds and the guardian's delays.
 - **Set up simulations**: sea state (current, waves, timed plans), sonar model and simulation
   slow-down.
 - **Draw survey paths** in the Survey Pattern Designer: lawnmower, circle, spiral, expanding
@@ -130,7 +136,12 @@ The status bar should read **ROS: connected**. `bash build.sh` does it all in on
 - **On real water the map stays empty for about a second**, until the first GPS fixes anchor it.
   No driving is needed.
 - **The link guardian is ON by default** in every real session: if the laptop goes silent for
-  15 s, the autopilot brings the boat back along its trail.
+  15 s, the autopilot brings the boat back along its trail (thrusters at neutral after 7 s). It
+  keeps driving home until you press **Take back control** (the station tells you when the link is
+  fine again); the boat then holds where it is, the run paused.
+- **Set the router password once** for the SIGNAL STRENGTH box: `"link": {"router_password": "..."}`
+  in `~/.config/blueboat_mcs/config.json` (never in the repository). Without it the box says
+  *router login refused* and only the heartbeat warning works.
 - **For simulated results, choose the sonar model "Ray-cast — harbour, fast"**. "Geometric" is
   the dialog default but is an older sonar. The allowed simulation settings are in the
   superproject's `SIM_VALIDITY_CONDITIONS.md`.
@@ -142,7 +153,7 @@ The status bar should read **ROS: connected**. `bash build.sh` does it all in on
 
 | Path | Content |
 |---|---|
-| `~/.config/blueboat_mcs/config.json` | Optional settings override. Every topic name, threshold and folder is in `mcs/config/settings.py`; put only the keys you change |
+| `~/.config/blueboat_mcs/config.json` | Optional settings override. Every topic name, threshold and folder is in `mcs/config/settings.py`; put only the keys you change. The **?** window of the SIGNAL STRENGTH box writes its `"link"` and `"guardian"` sections |
 | `~/.config/blueboat_mcs/trajectories/` | Designer paths: `<name>.yaml` (what the boat follows) and `<name>.meta.yaml` (editor data) |
 | `~/.config/blueboat_mcs/sea_states/` | Saved sea-state plans |
 | `~/worlds/<path>/<world>/` | Generated Gazebo worlds (from the BlueBoat-SSS-Sim World Builder) |

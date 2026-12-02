@@ -42,6 +42,10 @@ C_FIX_OTHER = QColor(TEXT_DIM)           # invalid, duplicate, initialising, rei
 C_SAFETY = QColor("#f0883e")
 # The link guardian's Guardian Home (station map; 2026-11-26).
 C_GUARDIAN_HOME = QColor("#3fb950")
+# Where the WiFi link was low (station map; 2026-12-02): translucent red, darker
+# where it was BAD.
+C_LINK_WEAK = QColor(248, 81, 73, 60)
+C_LINK_BAD = QColor(248, 81, 73, 120)
 C_TARGET_LINE = QColor("#e3b341")
 C_PREDICTED = QColor("#bc8cff")
 C_MANUAL_TARGET = QColor("#ff6b9d")

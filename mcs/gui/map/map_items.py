@@ -418,3 +418,34 @@ class EllipseItem(QGraphicsEllipseItem):
     def geometry(self) -> tuple[float, float, float, float, float] | None:
         """(x, y, a, b, theta) last placed, for tests."""
         return self._geom
+
+
+class LinkAreaItem(QGraphicsPathItem):
+    """(2026-12-02) Where the WiFi link to the Base Station was low: translucent red
+    squares in scene metres (core/link.LinkArea cells, projected by the view), darker
+    where it was BAD. No outline; under the paths and trails (z 9). Not a layer the
+    operator can hide: Clear Paths empties it."""
+
+    def __init__(self, z: float = 9.0) -> None:
+        super().__init__()
+        self.setZValue(z)
+        self.setPen(QPen(Qt.PenStyle.NoPen))
+        self.setBrush(QBrush(theme.C_LINK_WEAK))
+        self._bad = QGraphicsPathItem(self)
+        self._bad.setPen(QPen(Qt.PenStyle.NoPen))
+        self._bad.setBrush(QBrush(theme.C_LINK_BAD))
+
+    def set_cells(self, rects) -> None:
+        """``rects``: [(x0, y0, x1, y1, rank)] in scene metres; rank 2 = BAD."""
+        weak, bad = QPainterPath(), QPainterPath()
+        weak.setFillRule(Qt.FillRule.WindingFill)
+        bad.setFillRule(Qt.FillRule.WindingFill)
+        for x0, y0, x1, y1, rank in rects:
+            (bad if rank >= 2 else weak).addRect(
+                QRectF(QPointF(x0, y0), QPointF(x1, y1)).normalized())
+        self.setPath(weak)
+        self._bad.setPath(bad)
+
+    def cell_counts(self) -> tuple[int, int]:
+        """(weak, bad) squares drawn (the smoke test reads it)."""
+        return (self.path().elementCount() // 5, self._bad.path().elementCount() // 5)

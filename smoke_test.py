@@ -2781,7 +2781,7 @@ assert not _sum(_rd, armed=False, run_active=True).rearm.enabled
 _v = _sum(_rd, mode="RTL")
 assert _v.state.startswith("TAKEN OVER") and _v.reclaim.enabled
 _v = _sum(_rd, mode="GUIDED", run_active=True)
-assert _v.reclaim.enabled                            # the hand-back resumes the run
+assert _v.reclaim.enabled                            # one press, even during a run
 _v = _sum(_rd, fcu_connected=False)
 assert _v.state.startswith("LINK LOST") and not _v.check.enabled
 assert _sum(None).state.startswith("Starting the guardian companion")
@@ -2921,6 +2921,554 @@ _go_bus.guardian_status_received.emit(time.monotonic(), {
     "ack": {"seq": _go_log[0][2], "cmd": "off", "ok": False, "detail": "refused"}})
 assert _pump(lambda: bool(_go_done), 2.0) and _go_done[-1][0] is False
 print("guardian ok")
+
+# --- Weak WiFi link (owner order, 2026-12-02) --------------------------------
+# The SIGNAL STRENGTH box, the weak-link area, the alarm and the weak-link return.
+# Rules in core/link.py (Qt-free, a fake clock here); the companion's settings in its
+# environment, its argv unchanged.
+import json as _ljson
+
+from mcs.core import link as _lk
+from mcs.ros.launch_manager import guardian_env as _genv
+
+_lc = AppConfig().link
+# Levels: the POC's edges, and its percentage.
+for _dbm, _lvl in ((-65, _lk.GOOD), (-66, _lk.FAIR), (-75, _lk.FAIR), (-76, _lk.WEAK),
+                   (-82, _lk.WEAK), (-83, _lk.BAD)):
+    assert _lk.level_of(_dbm, _lc) == _lvl, (_dbm, _lk.level_of(_dbm, _lc))
+assert _lk.pct(-100) == 0 and _lk.pct(-50) == 100 and _lk.pct(-30) == 100
+assert _lk.pct(-75) == 50 and _lk.pct(-120) == 0
+assert _lk.LABELS[_lk.WEAK] == "WEAK - risky" and _lk.LABELS[_lk.BAD] == "BAD - loss likely"
+
+_ln = 1000.0
+
+
+def _lrd(link=None, rth=None, check=None, guardian_on=True, t=None, **extra):
+    payload = {"connected": True, "armed": True, "mode": "MANUAL", "want_on": True,
+               "guardian_on": guardian_on, "check": check or {"ready": True, "script": True,
+                                                              "rth": True}}
+    if link is not None:
+        payload["link"] = link
+    if rth is not None:
+        payload["rth"] = rth
+    payload.update(extra)
+    return _g.GuardianReadout.from_json(payload, received_mono=_ln if t is None else t)
+
+
+def _lnk(dbm=-60, state="ok", age=0.3, **kw):
+    d = {"state": state, "dbm": dbm if state == "ok" else None, "clients": 1, "mac": "AA",
+         "warning": "", "detail": "", "age_s": age}
+    d.update(kw)
+    return d
+
+
+_s = _lk.sample(_lrd(_lnk(-60)), _ln - 0.5, _ln, _lc)
+assert _s.valid and _s.level == _lk.GOOD and not _s.low and _s.good, _s
+assert _s.text() == "-60 dBm · 80 % · GOOD", _s.text()
+_s = _lk.sample(_lrd(_lnk(-78)), _ln - 0.5, _ln, _lc)
+assert _s.level == _lk.WEAK and _s.low and not _s.bad and not _s.good
+assert _s.area_rank == _lk.AREA_WEAK and "WEAK - risky" in _s.text()
+_s = _lk.sample(_lrd(_lnk(-85)), _ln - 0.5, _ln, _lc)
+assert _s.level == _lk.BAD and _s.bad and _s.area_rank == _lk.AREA_BAD
+_s = _lk.sample(_lrd(_lnk(state="no_boat")), _ln - 0.5, _ln, _lc)
+assert _s.level == _lk.NO_BOAT and _s.low and not _s.bad and _s.pct == 0
+assert _s.area_rank == _lk.AREA_BAD and not _s.fine           # a full loss: no return
+# Unknown is not weak: router refused / unreachable / stale -> NO DATA, never low.
+_s = _lk.sample(_lrd(_lnk(state="login_refused", detail="login refused")), _ln - 0.5, _ln, _lc)
+assert _s.level == _lk.NO_DATA and not _s.low and not _s.good and "router_password" in _s.detail
+_s = _lk.sample(_lrd(_lnk(state="unreachable", detail="timed out")), _ln - 0.5, _ln, _lc)
+assert _s.level == _lk.NO_DATA and not _s.low and "unreachable" in _s.detail
+_s = _lk.sample(_lrd(_lnk(-60, age=3.0), t=_ln - 2.0), _ln - 0.5, _ln, _lc)
+assert _s.level == _lk.NO_DATA and "old" in _s.detail          # 3 + 2 s > 4 s
+# ... but a silent heartbeat is low whatever the router says (never a return: 2026-12-02).
+_s = _lk.sample(_lrd(_lnk(-60)), _ln - 3.5, _ln, _lc)
+assert _s.hb_silent and _s.low and not _s.bad and not _s.good and not _s.fine
+assert _s.area_rank == _lk.AREA_BAD and "SILENT" in _s.heartbeat_text()
+# Fine (Take back control offered) = the heartbeat here and GOOD / FAIR / NO DATA.
+assert _lk.sample(_lrd(_lnk(-70)), _ln - 0.5, _ln, _lc).fine
+assert not _lk.sample(_lrd(_lnk(-78)), _ln - 0.5, _ln, _lc).fine
+assert _lk.sample(_lrd(_lnk(state="unreachable")), _ln - 0.5, _ln, _lc).fine
+# Inert before a link report and a first heartbeat.
+assert not _lk.sample(_lrd(_lnk(-85)), None, _ln, _lc).low
+assert not _lk.sample(_lrd(None), _ln - 9.0, _ln, _lc).low
+assert _lk.sample(None, _ln, _ln, _lc).level == _lk.NO_DATA
+
+# The weak-link area: lat/lon cells, worst rank kept, cleared on demand only.
+_la = _lk.LinkArea(cell_m=3.0)
+assert _la.add(33.93, 130.73, _lk.AREA_WEAK) and not _la.add(33.93, 130.73, _lk.AREA_WEAK)
+assert _la.add(33.93, 130.73, _lk.AREA_BAD) and not _la.add(33.93, 130.73, _lk.AREA_WEAK)
+assert _la.add(33.9301, 130.73, _lk.AREA_WEAK) and len(_la.cells) == 2
+assert not _la.add(0.0, 0.0, _lk.AREA_BAD) and not _la.add(33.9, 130.7, 0)
+_cl = _la.cells_latlon()
+assert all(c[2] > c[0] and c[3] > c[1] for c in _cl)
+assert abs((_cl[0][2] - _cl[0][0]) * 111_320.0 - 3.0) < 1e-6
+_lv = _la.version
+_la.clear()
+assert not _la.cells and _la.version > _lv
+
+# The supervisor, on a fake clock.
+_base = {"real_session": True, "companion_fresh": True, "guardian_on": True,
+         "rth_supported": True, "rth": None, "estop_latched": False, "motors_enabled": True,
+         "fcu_mode": "MANUAL", "has_position": True, "armed": True,
+         "guardian_in_charge": False}
+
+
+def _inp(**kw):
+    d = dict(_base)
+    d.update(kw)
+    return _lk.ReturnInputs(**d)
+
+
+def _smp(level, hb_silent=False):
+    dbm = {_lk.GOOD: -60, _lk.FAIR: -70, _lk.WEAK: -78, _lk.BAD: -85}.get(level)
+    return _lk.LinkSample(level=level, dbm=dbm, pct=None if dbm is None else _lk.pct(dbm),
+                          hb_age=4.0 if hb_silent else 0.5, hb_silent=hb_silent, valid=True)
+
+
+def _kinds(intents):
+    return [i.kind for i in intents]
+
+
+_sup = _lk.LinkSupervisor(_lc)
+assert _sup.step(0.0, _smp(_lk.GOOD), _inp()) == []
+assert _sup.status(0.0, _smp(_lk.GOOD), _inp())[0].startswith("armed")
+_out = _sup.step(1.0, _smp(_lk.WEAK), _inp())
+assert _kinds(_out) == ["alert_low", "banner"] and "WEAK LINK" in _out[1].text, _out
+assert _sup.step(2.0, _smp(_lk.WEAK), _inp()) == []           # same episode: once
+assert _sup.step(3.0, _smp(_lk.BAD), _inp()) == []            # BAD from t = 3
+assert _sup.status(4.0, _smp(_lk.BAD), _inp())[0].startswith("BAD — return in")
+assert _sup.step(7.9, _smp(_lk.BAD), _inp()) == []
+_out = _sup.step(8.0, _smp(_lk.BAD), _inp())                  # 5 s BAD
+assert _kinds(_out) == ["alert_return", "banner", "hold_here", "disable", "rth_start"], _out
+assert "WEAK-LINK RETURN" in _out[1].text and _out[1].level == "err"
+assert _sup.state == _lk.RETURNING and _sup.motors_held
+# Not picked up (another seq), or failed: re-sent every retry_s while the boat hears us;
+# in a full loss (no heartbeat) never: the guardian's own timers decide.
+_sup.rth_seq = 11
+assert _sup.step(9.0, _smp(_lk.BAD), _inp(rth={"state": "idle", "seq": 3})) == []
+assert _kinds(_sup.step(10.5, _smp(_lk.BAD), _inp(rth={"state": "idle", "seq": 3}))) == ["rth_start"]
+_sup.rth_seq = 12
+_rf12 = {"state": "failed", "seq": 12}
+assert _sup.step(11.0, _smp(_lk.BAD), _inp(rth=_rf12)) == []
+assert _sup.step(13.0, _smp(_lk.BAD, hb_silent=True), _inp(rth=_rf12)) == []
+assert _kinds(_sup.step(13.5, _smp(_lk.BAD), _inp(rth=_rf12))) == ["rth_start"]
+_sup.rth_seq = 13
+_rr = {"state": "returning", "seq": 13, "want": True}
+assert _sup.step(14.0, _smp(_lk.BAD), _inp(rth=_rr)) == []     # carried out: no resend
+assert _sup.status(14.0, _smp(_lk.BAD), _inp(rth=_rr))[0].startswith("RETURNING — the guardian")
+# (2026-12-02) The link fine again: never handed back by itself. After 5 s fine:
+# warned once (banner + sound), Take back control offered; it keeps driving home.
+assert _sup.step(15.0, _smp(_lk.FAIR), _inp(rth=_rr)) == []
+assert _sup.step(19.9, _lk.LinkSample(valid=True, hb_age=0.5), _inp(rth=_rr)) == []  # NO DATA: fine
+_out = _sup.step(20.0, _smp(_lk.GOOD), _inp(rth=_rr))
+assert _kinds(_out) == ["alert_good", "banner"] and "Take back control" in _out[1].text, _out
+assert _sup.offer and _sup.state == _lk.RETURNING and _out[1].level == "ok"
+for _t in (25.0, 40.0, 80.0):
+    assert _sup.step(_t, _smp(_lk.GOOD), _inp(rth=_rr)) == []    # said once, no rth_stop
+assert _sup.status(80.0, _smp(_lk.GOOD), _inp(rth=_rr))[0] == "RETURNING — link fine: Take back control"
+assert _sup.takeover_active(_inp())
+# One press: hold here; the main window orders the guardian's reclaim; MANUAL -> enable.
+_out = _sup.take_back(81.0, _inp(rth=_rr, fcu_mode="LOITER", guardian_in_charge=True))
+assert _kinds(_out) == ["hold_here", "banner"] and _sup.state == _lk.HANDBACK and not _sup.offer
+assert _sup.status(81.0, _smp(_lk.GOOD), _inp())[0].startswith("taking back control")
+assert _sup.step(82.0, _smp(_lk.GOOD), _inp(fcu_mode="LOITER", guardian_in_charge=True)) == []
+_out = _sup.step(83.0, _smp(_lk.GOOD), _inp(fcu_mode="MANUAL"))
+assert _kinds(_out) == ["hold_here", "enable", "banner"] and "holds here" in _out[2].text, _out
+assert _sup.state == _lk.WATCH and not _sup.motors_held and _sup.suppressed
+_sup.step(88.5, _smp(_lk.GOOD), _inp())
+assert not _sup.suppressed                                     # 5 s good after the press
+# A new low episode alarms only after 30 s not low.
+assert _kinds(_sup.step(90.0, _smp(_lk.WEAK), _inp())) == ["alert_low", "banner"]  # 75 s after
+_sup.step(91.0, _smp(_lk.GOOD), _inp())
+assert _kinds(_sup.step(100.0, _smp(_lk.WEAK), _inp())) == []  # 9 s after: no alarm
+_sup.step(101.0, _smp(_lk.GOOD), _inp())
+assert _kinds(_sup.step(131.5, _smp(_lk.WEAK), _inp())) == ["alert_low", "banner"]
+# A full loss (no heartbeat, the boat off the WiFi): warning only, the station orders
+# nothing (the guardian's own timers act).
+_sup = _lk.LinkSupervisor(_lc)
+_out = _sup.step(0.0, _smp(_lk.GOOD, hb_silent=True), _inp())
+assert "NO HEARTBEAT" in _out[1].text
+assert _sup.step(10.0, _smp(_lk.GOOD, hb_silent=True), _inp()) == [] and _sup.state == _lk.WATCH
+assert _sup.step(20.0, _smp(_lk.BAD, hb_silent=True), _inp()) == []
+assert _sup.step(30.0, _smp(_lk.NO_BOAT), _inp()) == [] and _sup.state == _lk.WATCH
+# A link-loss takeover (the script's timers): once the link is fine for 5 s, the same
+# offer; a BAD signal meanwhile orders nothing (the guardian already drives).
+_sup = _lk.LinkSupervisor(_lc)
+_tk = {"guardian_in_charge": True, "fcu_mode": "GUIDED"}
+_sup.step(0.0, _smp(_lk.GOOD, hb_silent=True), _inp(**_tk))
+assert _sup.status(0.0, _smp(_lk.GOOD, hb_silent=True),
+                   _inp(**_tk))[0].startswith("TAKEN OVER (link lost)")
+assert _sup.step(1.0, _smp(_lk.GOOD), _inp(**_tk)) == []      # the heartbeat back: wait
+_out = _sup.step(6.0, _smp(_lk.GOOD), _inp(**_tk))
+assert _kinds(_out) == ["alert_good", "banner"] and "link loss" in _out[1].text and _sup.offer
+assert _sup.status(6.0, _smp(_lk.GOOD), _inp(**_tk))[0] == "TAKEN OVER — link fine: Take back control"
+_sup.step(7.0, _smp(_lk.BAD), _inp(**_tk))
+assert "rth_start" not in _kinds(_sup.step(13.0, _smp(_lk.BAD), _inp(**_tk))) and not _sup.offer
+_out = _sup.take_back(14.0, _inp(**_tk))
+assert _kinds(_out) == ["hold_here", "banner"]
+_out = _sup.step(15.0, _smp(_lk.GOOD), _inp(fcu_mode="MANUAL"))
+assert _kinds(_out) == ["hold_here", "banner"], _out           # motors never closed here
+assert _lk.LinkSupervisor(_lc).take_back(0.0, _inp(), "x") == []   # nothing to take back
+# The order never reached the boat, and the link is fine again: control back at once.
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp())
+_sup.step(5.0, _smp(_lk.BAD), _inp())
+_sup.rth_seq = 5
+assert _sup.step(6.0, _smp(_lk.GOOD), _inp(rth={"state": "starting", "seq": 5})) == []
+_out = _sup.step(11.0, _smp(_lk.GOOD), _inp(rth={"state": "starting", "seq": 5}))
+assert _kinds(_out) == ["hold_here", "enable", "banner"] and "never reached" in _out[-1].text
+assert _sup.state == _lk.WATCH
+
+# Operator wins: E-STOP latched -> warning only; no return.
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp(estop_latched=True))
+_out = _sup.step(5.0, _smp(_lk.BAD), _inp(estop_latched=True))
+assert "disable" not in _kinds(_out) and "rth_start" not in _kinds(_out)
+assert "E-STOP latched" in _out[-1].text and _sup.state == _lk.WATCH
+assert _sup.step(6.0, _smp(_lk.BAD), _inp(estop_latched=True)) == []   # said once
+# Old script, guardian OFF, companion silent, the boat disarmed: no return.
+for _kw, _why in (({"rth_supported": False}, "old script"),
+                  ({"guardian_on": False}, "guardian OFF"),
+                  ({"companion_fresh": False}, "not reporting"),
+                  ({"armed": False}, "boat disarmed")):
+    _sup = _lk.LinkSupervisor(_lc)
+    _sup.step(0.0, _smp(_lk.BAD), _inp(**_kw))
+    _out = _sup.step(5.0, _smp(_lk.BAD), _inp(**_kw))
+    assert "rth_start" not in _kinds(_out) and _why in _out[-1].text, (_kw, _out)
+_sup = _lk.LinkSupervisor(_lc)
+assert _sup.step(5.0, _smp(_lk.BAD), _inp(real_session=False)) == []
+# E-STOP during a return: cancelled (rth_stop = the hand-back order), the boat stays
+# stopped, armed again after 5 s good.
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp())
+_sup.step(5.0, _smp(_lk.BAD), _inp())
+_out = _sup.cancel(6.0, "E-STOP")
+assert _kinds(_out) == ["rth_stop", "banner"] and "CANCELLED" in _out[1].text
+assert _sup.state == _lk.WATCH and _sup.suppressed and _sup.motors_held
+assert _sup.cancel(6.5, "E-STOP") == []                                # nothing left
+_out = _sup.step(12.0, _smp(_lk.BAD), _inp())
+assert "rth_start" not in _kinds(_out) and "cancelled by the operator" in _out[-1].text
+assert _sup.status(12.0, _smp(_lk.BAD), _inp())[0].startswith("motors held")
+_sup.step(13.0, _smp(_lk.GOOD), _inp())
+_sup.step(18.0, _smp(_lk.GOOD), _inp())
+assert not _sup.suppressed
+_sup.motors_on()
+assert _sup.status(18.0, _smp(_lk.GOOD), _inp())[0].startswith("armed")
+# The latched E-STOP seen during a return cancels it too (fallback).
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp())
+_sup.step(5.0, _smp(_lk.BAD), _inp())
+assert _kinds(_sup.step(5.5, _smp(_lk.BAD), _inp(estop_latched=True))) == ["rth_stop", "banner"]
+# Guardian turned OFF during a return: as Take back control (the script hands back at OFF).
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp())
+_sup.step(5.0, _smp(_lk.BAD), _inp())
+assert _kinds(_sup.step(6.0, _smp(_lk.BAD), _inp(guardian_on=False))) == ["hold_here", "banner"]
+assert _sup.state == _lk.HANDBACK
+assert "enable" in _kinds(_sup.step(7.0, _smp(_lk.BAD), _inp(guardian_on=False, fcu_mode="MANUAL")))
+# Refused by the script: the return ends and control comes back at once (hold here,
+# motors on); no new return until 5 s of good link.
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp())
+_sup.step(5.0, _smp(_lk.BAD), _inp())
+_sup.rth_seq = 5
+_rf = {"state": "refused", "seq": 5, "detail": "return refused: guardian not ON"}
+_out = _sup.step(6.0, _smp(_lk.BAD), _inp(rth=_rf))
+assert _kinds(_out) == ["hold_here", "enable", "banner"], _kinds(_out)
+assert "REFUSED" in _out[-1].text and "You have control" in _out[-1].text
+assert _sup.state == _lk.WATCH and not _sup.motors_held and _sup.suppressed
+assert "rth_start" not in _kinds(_sup.step(9.0, _smp(_lk.BAD), _inp(rth=_rf)))  # not re-sent
+assert _sup.status(9.0, _smp(_lk.BAD), _inp(rth=_rf))[0].startswith("off: cancelled")
+# Take back control never confirmed: no enable, the operator is told to press again.
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp())
+_sup.step(5.0, _smp(_lk.BAD), _inp())
+_sup.take_back(10.0, _inp(fcu_mode="GUIDED", guardian_in_charge=True))
+_out = _sup.step(26.0, _smp(_lk.GOOD), _inp(fcu_mode="GUIDED", guardian_in_charge=True))
+assert _kinds(_out) == ["banner"] and "Take back control again" in _out[0].text
+assert _sup.state == _lk.WATCH and _sup.motors_held
+# Launched without motors: 'enable' is never sent (it would turn them on).
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.BAD), _inp(motors_enabled=False))
+_sup.step(5.0, _smp(_lk.BAD), _inp(motors_enabled=False))
+_sup.take_back(6.0, _inp(motors_enabled=False))
+_out = _sup.step(7.0, _smp(_lk.GOOD), _inp(motors_enabled=False, fcu_mode="MANUAL"))
+assert "enable" not in _kinds(_out) and "without motors" in _out[-1].text
+
+# The companion's settings: in its environment, never on its (pinned) command line.
+_ec = AppConfig()
+_ec.link.router_password = "s3cret"
+_ec.link.boat_mac = "AA:BB"
+_env = _genv(_ec)
+_lset = _ljson.loads(_env["BLUEBOAT_LINK"])
+assert _lset == {"enabled": True, "host": "192.168.2.3", "port": 8728, "user": "admin",
+                 "poll_s": 1.0, "boat_mac": "AA:BB"}, _lset
+assert _env["BLUEBOAT_BS_PASSWORD"] == "s3cret"
+assert _ljson.loads(_env["BLUEBOAT_GUARDIAN"]) == {"neutral_s": 7.0, "timeout_s": 15.0}
+_gc2 = _gcmd(_ec, _LP(session=True))
+assert _gc2 == [sys.executable, "-u", _gc2[2], "watch"] and "s3cret" not in " ".join(_gc2)
+assert AppConfig().link.router_password == ""                # never in the repository
+
+# The GUARDIAN box words a return; an older companion (no link / rth) changes nothing.
+_rdr = _lrd(_lnk(-85), rth={"state": "returning", "seq": 2, "want": True}, t=_now)
+assert _rdr.link["dbm"] == -85 and _rdr.rth_state == "returning" and _rdr.rth_supported
+_v = _sum(_rdr, mode="GUIDED")
+assert _v.state.startswith("RETURNING — weak link: the boat retraces its path"), _v.state
+assert _v.level == "err" and _v.reclaim.enabled
+assert _sum(_lrd(rth={"state": "starting", "seq": 2, "want": True}, t=_now)).state.startswith(
+    "RETURNING — weak link: ordering")
+assert _rd.link is None and _rd.rth is None and _rd.rth_state == "idle"
+assert not _rd.rth_supported
+
+# In the window: the box (top-left, real sessions only), the banner, the sound, the
+# area, the return's orders and the START RUN blocker.
+_gm = w.store.mission
+_g_saved = (_gm.launch_running, _gm.simulation, _gm.replay, _gm.manual_target)
+_rb = w.store.robot
+_r_saved = (_rb.fcu_connected, _rb.armed, _rb.fcu_mode, _rb.lat, _rb.lon, _rb.has_odom,
+            _rb.x, _rb.y)
+_ss = w.store.session
+_ss_saved = (_ss.active, _ss.motors_enabled, _ss.state, _ss.state_t)
+_l_state_saved = w.launcher._state
+import json as _json_lh
+
+from mcs.config.settings import LinkConfig as _LinkConfig
+
+_lsent = []
+_orig = (w.commands.send_guardian_command, w.commands.link_motors_off,
+         w.commands.link_motors_on, w.commands.publish_manual_target)
+try:
+    w.commands.send_guardian_command = (
+        lambda cmd, **kw: _lsent.append((cmd, kw) if kw else cmd) or 40 + len(_lsent))
+    w.commands.link_motors_off = lambda: _lsent.append("disable") or True
+    w.commands.link_motors_on = lambda me: (_lsent.append("enable") or True, "")
+    w.commands.publish_manual_target = lambda x, y: _lsent.append(("target", round(x, 3), round(y, 3)))
+    _gm.launch_running, _gm.simulation, _gm.replay = False, True, False
+    w._on_tick()
+    assert w.link_box.isHidden()                                       # simulation
+    _gm.launch_running, _gm.simulation = True, False
+    w.launcher._state = "running"
+    _ss.motors_enabled = True
+    _rb.has_odom, _rb.x, _rb.y = True, 12.0, -4.0
+    _rb.lat, _rb.lon = 33.93, 130.73
+
+    def _lemit(dbm, state="ok", rth=None):
+        _t = time.monotonic()
+        w.bus.mavros_state_received.emit(_t, True, True, "MANUAL")
+        payload = {"connected": True, "armed": True, "mode": "MANUAL", "want_on": True,
+                   "guardian_on": True, "check": {"ready": True, "script": True, "rth": True},
+                   "link": _lnk(dbm, state=state)}
+        if rth is not None:
+            payload["rth"] = rth
+        w.bus.guardian_status_received.emit(_t, payload)
+        app.processEvents()
+        w._on_tick()
+
+    _lemit(-60)
+    assert not w.link_box.isHidden() and (w.link_box.x(), w.link_box.y()) == (8, 8)
+    assert w.link_box.level_label.text() == "-60 dBm · 80 % · GOOD"
+    assert w.link_box.text_of("Auto-return").startswith("armed")
+    assert w.link_box.bar.value == 80 and w.link_box.motors_btn.isHidden()
+    assert not w.store.link_area.cells and w.map_view.link_banner.isHidden()
+    _lemit(-78)                                                        # WEAK: alarm
+    assert w.link_sound.played[-1:] == ["link_low"]
+    assert not w.map_view.link_banner.isHidden()
+    assert "WEAK LINK" in w.map_view.link_banner.text()
+    assert w.store.link_area.cells and max(w.store.link_area.cells.values()) == _lk.AREA_WEAK
+    assert app.activeModalWidget() is None                             # never a dialog
+    w.map_view.link_banner.mousePressEvent(_types.SimpleNamespace(accept=lambda: None))
+    assert w.map_view.link_banner.isHidden()                           # a click hides it
+    _lemit(-85)                                                        # BAD
+    assert max(w.store.link_area.cells.values()) == _lk.AREA_BAD
+    assert w.link_box.text_of("Auto-return").startswith("BAD — return in")
+    w.link_sup.bad_since -= 6.0                                        # 5 s later
+    _lemit(-85)
+    assert w.link_sound.played[-1] == "link_return"
+    assert _lsent[:3] == [("target", 12.0, -4.0), "disable", "rth_start"], _lsent
+    assert _gm.manual_target == (12.0, -4.0)                           # run paused
+    assert "WEAK-LINK RETURN" in w.map_view.link_banner.text()
+    assert _ss.link_return == "returning" and _ss.link_motors_held
+    from mcs.models.store import now_mono as _now_mono
+    _ss.active, _ss.state, _ss.state_t = True, {"state": "idle"}, _now_mono()
+    assert "weak-link return in progress" in w.run_session.start_blockers()
+    # E-STOP cancels it; the boat stays stopped until Motors back ON.
+    _lsent.clear()
+    w.bus.estop_state_changed.emit("estop")
+    app.processEvents()
+    assert _lsent == ["rth_stop"] and w.link_sup.suppressed, _lsent
+    _lemit(-85)
+    assert not w.link_box.motors_btn.isHidden() and w.link_box.motors_btn.isEnabled()
+    assert any("Motors back ON" in b for b in w.run_session.start_blockers())
+    _rb.x, _rb.y = 15.0, -2.0                                          # it drifted
+    _lsent.clear()
+    w.link_box.motors_btn.click()
+    assert _lsent == [("target", 15.0, -2.0), "enable"], _lsent        # held HERE first
+    assert not w.link_sup.motors_held
+    _lemit(-60)
+    assert w.link_box.motors_btn.isHidden() and w.link_box.take_back_btn.isHidden()
+    # (2026-12-02) A return driven home until Take back control: offered once the
+    # link is fine (sound, banner, highlighted button), one press, motors on at MANUAL.
+    w.link_sup.reset()
+    _lemit(-85)
+    w.link_sup.bad_since -= 6.0
+    _lsent.clear()
+    _lemit(-85)
+    assert _lsent[-2:] == ["disable", "rth_start"] and w.link_sup.state == _lk.RETURNING
+    _lrr = {"state": "returning", "seq": w.link_sup.rth_seq, "want": True}
+    _lemit(-85, rth=_lrr)
+    assert not w.link_box.take_back_btn.isHidden()
+    assert "background" not in w.link_box.take_back_btn.styleSheet()   # not offered yet
+    _lemit(-60, rth=_lrr)
+    w.link_sup.fine_since -= 6.0
+    _lemit(-60, rth=_lrr)
+    assert w.link_sound.played[-1] == "link_good" and w.link_sup.offer
+    assert "LINK FINE AGAIN" in w.map_view.link_banner.text()
+    assert "background" in w.link_box.take_back_btn.styleSheet()
+    assert w.link_box.text_of("Auto-return") == "RETURNING — link fine: Take back control"
+    assert "rth_stop" not in _lsent and w.link_sup.state == _lk.RETURNING
+    _rb.x, _rb.y = 20.0, 1.0
+    _lsent.clear()
+    w.link_box.take_back_btn.click()                                   # one press
+    assert app.activeModalWidget() is None
+    assert _lsent == [("target", 20.0, 1.0), "reclaim"], _lsent
+    assert w.link_sup.state == _lk.HANDBACK
+    _lsent.clear()
+    _lemit(-60, rth={"state": "idle", "seq": 99})                     # MANUAL again
+    assert _lsent == [("target", 20.0, 1.0), "enable"], _lsent
+    assert w.link_sup.state == _lk.WATCH and not w.link_sup.motors_held
+    assert w.link_box.take_back_btn.isHidden()
+    # The GUARDIAN box's Take back control is one press too (no question).
+    _lsent.clear()
+    w.guardian_box.reclaim_button.setEnabled(True)
+    w.guardian_box.reclaim_button.click()
+    assert app.activeModalWidget() is None and _lsent == ["reclaim"], _lsent
+    _lemit(-60)
+    # Clear Paths empties the area; a run start (reset_experiment) does not.
+    w.store.reset_experiment()
+    assert w.store.link_area.cells
+    w._on_clear_paths()
+    assert not w.store.link_area.cells
+    # The map draws the cells (the item, projected by the caller).
+    w.map_view.link_area.set_cells([(0, 0, 3, 3, 1), (3, 0, 6, 3, 2), (0, 3, 3, 6, 1)])
+    assert w.map_view.link_area.cell_counts() == (2, 1)
+    # The box's "?" (2026-12-02): the summary with live values, the laptop-side settings.
+    w.store.guardian.check = dict(w.store.guardian.check or {}, neutral=7.0, timeout=15.0)
+    w.link_box.help_btn.click()
+    _lh = w.link_help
+    assert _lh is not None and _lh.isVisible() and not _lh.isModal()
+    _lt = _lh.summary_text()
+    assert "no laptop for 7 s" in _lt and "no laptop for 15 s" in _lt and "7 s*" not in _lt
+    assert "below -75 dBm (WEAK)" in _lt and "for 5 s, the boat still heard" in _lt, _lt
+    assert "Take back control" in _lt and "Release E-STOP" in _lt
+    assert "The laptop does nothing meanwhile" in _lt and "boat disarmed" in _lt
+    assert "On the autopilot: neutral 7 s, takeover 15 s." in _lh.boat_label.text()
+    _lh_dir = Path(tempfile.mkdtemp(prefix="mcs_smoke_link_"))
+    _lh_file = _lh_dir / "config.json"
+    _lh_file.write_text(_json_lh.dumps({"link": {"router_password": "kept", "trigger_s": 5},
+                                        "map": {"x": 1}}))
+    os.chmod(_lh_file, 0o600)
+    _lh.config_path = _lh_file
+    _lh.fields["fair_dbm"].setValue(-60.0)                            # above GOOD: refused
+    assert not _lh.apply_and_save() and w.cfg.link.fair_dbm == -75.0
+    assert "levels must go down" in _lh.status.text()
+    _lh.load_current()
+    _lh.fields["trigger_s"].setValue(8.0)
+    _lh.fields["sound"].setChecked(False)
+    assert _lh.apply_and_save()
+    assert w.cfg.link.trigger_s == 8.0 and w.cfg.link.sound is False and not w.link_sound.enabled
+    _lsaved = _json_lh.loads(_lh_file.read_text())
+    assert _lsaved["link"]["router_password"] == "kept" and _lsaved["map"] == {"x": 1}
+    assert _lsaved["link"]["trigger_s"] == 8.0 and set(_lk.SETTING_NAMES) <= set(_lsaved["link"])
+    assert (_lh_file.stat().st_mode & 0o777) == 0o600
+    assert "for 8 s, the boat still heard" in _lh.summary_text()
+    assert (_lk.LinkSupervisor(w.cfg.link).status(0.0, _smp(_lk.GOOD), _inp())[0]
+            == "armed — after 8 s BAD")                              # the rules use it
+    # (2026-12-02) The boat's delays: Apply guardian settings asks, sends, reports.
+    _lh._confirm_guardian = lambda n, t: False
+    _lh.neutral_spin.setValue(6.0)
+    _lh.timeout_spin.setValue(25.0)
+    _lsent.clear()
+    assert not _lh.apply_guardian() and "cancelled" in _lh.guardian_status.text()
+    _lh._confirm_guardian = lambda n, t: True
+    _lh.neutral_spin.setValue(30.0)
+    assert not _lh.apply_guardian() and "shorter" in _lh.guardian_status.text() and not _lsent
+    _lh.neutral_spin.setValue(6.0)
+    assert _lh.apply_guardian() and "Writing" in _lh.guardian_status.text()
+    assert not _lh.guardian_btn.isEnabled()
+    assert _lsent == [("guardian_params", {"neutral": 6.0, "timeout": 25.0})], _lsent
+    _gp_seq = w._guardian_params_pending[0]
+    w.store.guardian.ack = {"seq": _gp_seq, "cmd": "guardian_params", "ok": False,
+                            "detail": "a run is active - stop it first"}
+    w._on_tick()
+    assert "NOT written: a run is active" in _lh.guardian_status.text()
+    assert w.cfg.guardian.timeout_s == 15.0 and _lh.guardian_btn.isEnabled()
+    assert _lh.apply_guardian()
+    _gp_seq = w._guardian_params_pending[0]
+    w.store.guardian.ack = {"seq": _gp_seq, "cmd": "guardian_params", "ok": True,
+                            "detail": "written and read back: neutral after 6 s, takeover after 25 s"}
+    w._on_tick()
+    assert _lh.guardian_status.text().startswith("Written on the autopilot"), _lh.guardian_status.text()
+    assert (w.cfg.guardian.neutral_s, w.cfg.guardian.timeout_s) == (6.0, 25.0)
+    _gsaved = _json_lh.loads(_lh_file.read_text())
+    assert _gsaved["guardian"] == {"neutral_s": 6.0, "timeout_s": 25.0}
+    assert _gsaved["link"]["router_password"] == "kept"
+    assert "no laptop for 25 s" in _lh.summary_text()
+    assert _json_lh.loads(_genv(w.cfg)["BLUEBOAT_GUARDIAN"]) == {"neutral_s": 6.0,
+                                                                 "timeout_s": 25.0}
+    _lh.set_boat(7.0, 15.0)
+    assert "DIFFERENT" in _lh.boat_label.text()
+    _lh.set_boat(6.0, 25.0)
+    _lh_file.write_text("{not json")                                  # never overwritten
+    _lh.fields["trigger_s"].setValue(6.0)
+    assert _lh.apply_and_save() and w.cfg.link.trigger_s == 6.0
+    assert _lh_file.read_text() == "{not json" and "NOT saved" in _lh.status.text()
+    _lh.fields["auto_return"].setChecked(False)
+    _lh.config_path = None
+    assert _lh.apply_and_save() and "auto-return is OFF" in _lh.summary_text()
+    _lh.load_defaults()
+    assert _lh.apply_and_save() and "this session" in _lh.status.text()
+    assert _lk.settings_of(w.cfg.link) == _lk.settings_of(_LinkConfig()) and w.link_sound.enabled
+    _lh.close()
+    shutil.rmtree(_lh_dir, ignore_errors=True)
+    _lcfg_file = Path(tempfile.mkdtemp(prefix="mcs_smoke_cfg_")) / "config.json"
+    assert AppConfig.load(_lcfg_file).source_path == _lcfg_file
+    assert getattr(AppConfig(), "source_path", None) is None
+    shutil.rmtree(_lcfg_file.parent, ignore_errors=True)
+    # A launch being terminated (MAVROS stopping) is no weak link: nothing alarms.
+    w.launcher._state = "stopping"
+    _lsent.clear()
+    _lnow = len(w.link_sound.played)
+    w.store.fcu_heartbeat_t = time.monotonic() - 10.0
+    w._on_tick()
+    assert len(w.link_sound.played) == _lnow and _lsent == []
+    assert w.link_box.text_of("Auto-return").startswith("off: the session")
+    # Outside a real session the box hides and the supervisor forgets.
+    _gm.launch_running = False
+    w._on_tick()
+    assert w.link_box.isHidden() and w.link_sup.state == _lk.WATCH
+finally:
+    (w.commands.send_guardian_command, w.commands.link_motors_off,
+     w.commands.link_motors_on, w.commands.publish_manual_target) = _orig
+    _gm.launch_running, _gm.simulation, _gm.replay, _gm.manual_target = _g_saved
+    (_rb.fcu_connected, _rb.armed, _rb.fcu_mode, _rb.lat, _rb.lon, _rb.has_odom,
+     _rb.x, _rb.y) = _r_saved
+    _ss.active, _ss.motors_enabled, _ss.state, _ss.state_t = _ss_saved
+    w.launcher._state = _l_state_saved
+    w.store.guardian = None
+    w.store.fcu_heartbeat_t = None
+    w.store.link_area.clear()
+    w.link_sup.reset()
+    _lk.apply_settings(w.cfg.link, _lk.settings_of(_LinkConfig()))
+    w.link_sound.enabled = w.cfg.link.sound
+    w.cfg.guardian.neutral_s, w.cfg.guardian.timeout_s = 7.0, 15.0
+    w._guardian_params_pending = None
+    if w.link_help is not None:
+        w.link_help.close()
+    w.map_view.hide_link_banner()
+    w.map_view.clear_manual_target()
+    w.toolbar.set_manual_target_active(False)
+    w._on_tick()
+print("link ok")
 
 # --- BlueBoat-Perception companion (2026-10-16, by the user's order) --------
 # Started for every personalized-world Gazebo run (Session row: normal or
