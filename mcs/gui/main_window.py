@@ -777,12 +777,14 @@ class MainWindow(QMainWindow):
         ss.link_motors_held = self.link_sup.motors_held
         if not self._real_session():
             return
-        held = self.link_sup.motors_held and not self.link_sup.returning
+        # Motors back ON only once nothing drives the boat any more (2026-12-03: a
+        # link-loss takeover holds the gate too; Take back control re-opens it).
+        held = self.link_sup.motors_held and not self.link_sup.takeover_active(inp)
         why = ("E-STOP latched: Release E-STOP re-opens the motors"
                if self.commands.estop_latched else
                "" if ss.motors_enabled else "the session was launched without motors")
         status = (self.link_sup.status(now, s, inp) if inp.real_session
-                  else ("off: the session is starting / ending", "off"))
+                  else ("off: session starting / ending", "off"))
         take_back = (inp.real_session and self.link_sup.takeover_active(inp),
                      self.link_sup.offer)
         self.link_box.update_view(s, status, (held, held and not why, why), take_back)
@@ -893,7 +895,18 @@ class MainWindow(QMainWindow):
 
     def _on_estop_state_for_link(self, state: str) -> None:
         if state == "estop":
-            for intent in self.link_sup.cancel(station_clock().now(), "E-STOP"):
+            # (2026-12-03, owner) Every E-STOP of a real session tells the guardian
+            # (`rth_estop`, LGRD_RTH = 4; `stop` is already published): it latches it,
+            # never re-arms that boat (not even after a link loss), and gives the boat
+            # back if it drives it - a link-loss takeover as much as a weak-link return.
+            now = station_clock().now()
+            g = self.store.guardian
+            if self._real_session() and g is not None and g.rth_supported:
+                self.link_sup.rth_seq = self.commands.send_guardian_command("rth_estop")
+                self.link_sup.rth_sent_t = now
+                _LOG.warning("E-STOP: rth_estop sent to the guardian (seq %s)",
+                             self.link_sup.rth_seq)
+            for intent in self.link_sup.cancel(now, "E-STOP", send_stop=False):
                 self._do_link_intent(intent)
         elif state == "estop-released":
             self.link_sup.motors_released()

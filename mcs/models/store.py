@@ -35,6 +35,7 @@ from enum import Enum
 import numpy as np
 
 from mcs.config.settings import AppConfig
+from mcs.core.battery import PeakWindow
 from mcs.core.clock import station_clock
 from mcs.core.geo import GeoReferencer
 from mcs.core.link import LinkArea
@@ -82,7 +83,13 @@ class RobotState:
     armed: bool = False                     # /mavros/state: the AUTOPILOT's arming
     fcu_mode: str = ""                      # /mavros/state: ArduPilot mode name
     battery_v: float | None = None          # pack voltage, None = not reported
-    battery_pct: float | None = None        # charge fraction 0..1
+    # (2026-12-03) Highest pack voltage of the last BatteryConfig.peak_window_s: the
+    # Battery row's level (mcs/core/battery.py).
+    battery_v_peak: float | None = None
+    # Charge fraction 0..1 as the autopilot reports it. NOT SHOWN (owner order,
+    # 2026-12-03): a coulomb count since the autopilot's boot, ~100 % at every boot
+    # whatever the pack holds (mcs/core/battery.py). Never display it as a charge.
+    battery_pct: float | None = None
     battery_t: float | None = None          # reception time of the last message
     param_mode: str = "—"                   # 'default' / 'override'
     controller_ready: bool = False
@@ -390,6 +397,8 @@ class DataStore:
         # cleared only by Clear Paths, MainWindow._on_clear_paths).
         self.fcu_heartbeat_t: float | None = None
         self.link_area = LinkArea(cell_m=self.cfg.link.area_cell_m)
+        # (2026-12-03) The Battery row's recent-peak voltage (thrust sag).
+        self._battery_peak = PeakWindow(self.cfg.battery.peak_window_s)
 
     # -------------------------------------------------------------- updates
     def on_odom(self, t: float, pose, twist) -> None:
@@ -477,6 +486,7 @@ class DataStore:
         self.robot.battery_t = t
         if volts is not None:
             self.robot.battery_v = volts
+            self.robot.battery_v_peak = self._battery_peak.add(t, volts)
         if pct is not None:
             self.robot.battery_pct = pct
 

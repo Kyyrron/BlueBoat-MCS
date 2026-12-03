@@ -1043,31 +1043,73 @@ for i in range(200):
 app.processEvents()
 
 # --- Battery read-out (/mavros/battery, sensor_msgs/BatteryState) ---
-# percentage is a 0..1 FRACTION on the wire; the panel shows percent.
+# (2026-12-03, owner order) One number, the charge estimated from the VOLTAGE. The
+# autopilot's percentage is a coulomb count since ITS boot (read 98 % on a pack at
+# 13 %): stored, never shown.
 _bt = time.monotonic()
-w.bus.battery_received.emit(_bt, 15.62, 0.82)
+w.bus.battery_received.emit(_bt, 15.62, 0.98)       # 3.905 V/cell
 w._on_tick(); app.processEvents()
-assert w.store.robot.battery_pct == 0.82 and w.store.robot.battery_v == 15.62
+assert w.store.robot.battery_pct == 0.98 and w.store.robot.battery_v == 15.62
 _batt_txt = w.left_panel.robot_grid._values["Battery"].text()
-assert "82.0 %" in _batt_txt and "15.62 V" in _batt_txt, _batt_txt
+assert _batt_txt == "65 ± 10 %", _batt_txt
+_batt_tip = w.left_panel.robot_grid._values["Battery"].toolTip()
+assert "15.62 V" in _batt_tip and "Not the autopilot's %" in _batt_tip, _batt_tip
 # A field the FCU does not report arrives as None and must not wipe the
 # last good reading -- only the stamp advances.
 w.bus.battery_received.emit(time.monotonic(), None, None)
 w._on_tick(); app.processEvents()
-assert w.store.robot.battery_pct == 0.82 and w.store.robot.battery_v == 15.62
-# Colour follows the charge, and a stale row is greyed rather than trusted.
+assert w.store.robot.battery_pct == 0.98 and w.store.robot.battery_v == 15.62
+# Thrust sag: the estimate follows the recent PEAK, so a sag under load does not
+# turn the row red; the voltage now is in the tooltip.
+w.bus.battery_received.emit(time.monotonic(), 13.0, 0.97)
+w._on_tick(); app.processEvents()
+assert w.store.robot.battery_v == 13.0 and w.store.robot.battery_v_peak == 15.62
+assert w.left_panel.robot_grid._values["Battery"].text() == "65 ± 10 %"
+assert "13.00 V" in w.left_panel.robot_grid._values["Battery"].toolTip()
+from itertools import pairwise as _pairwise
+
+from mcs.core import battery as _bat
 from mcs.gui import theme
 from mcs.gui.left_panel import _battery_text as _bat_txt
 from mcs.models.store import RobotState as _RS
 
-assert _bat_txt(_RS(battery_pct=0.82, battery_t=time.monotonic()))[1] == theme.OK
-assert _bat_txt(_RS(battery_pct=0.30, battery_t=time.monotonic()))[1] == theme.WARN
-assert _bat_txt(_RS(battery_pct=0.05, battery_t=time.monotonic()))[1] == theme.ERR
-assert _bat_txt(_RS(battery_pct=0.82,
-                    battery_t=time.monotonic() - 60.0))[1] == theme.TEXT_DIM
-assert _bat_txt(_RS())[0] == "no data"
-# Voltage alone (no percentage reported) still renders.
-assert "12.10 V" in _bat_txt(_RS(battery_v=12.1, battery_t=time.monotonic()))[0]
+_bc = cfg.battery
+assert _bc.cells == 4
+_pw = _bat.PeakWindow(30.0)
+assert _pw.add(0.0, 15.0) == 15.0 and _pw.add(10.0, 13.0) == 15.0
+assert _pw.add(31.0, 13.5) == 13.5          # the 15.0 V sample left the window
+assert _bat.percent(None, _bc) is None
+assert _bat.percent(16.8, _bc) == 100.0 and _bat.percent(17.5, _bc) == 100.0
+assert _bat.percent(13.2, _bc) == 0.0 and _bat.percent(12.0, _bc) == 0.0
+assert abs(_bat.percent(4 * 3.83, _bc) - 50.0) < 1e-9
+_p = [_bat.percent(v / 100.0, _bc) for v in range(1300, 1700, 5)]
+assert all(a <= b for a, b in _pairwise(_p))         # monotonic in voltage
+# The 2026-10-28 bag: the autopilot said 57 % at ~14.0 V resting -- nearly empty.
+assert _bat.percent(14.0, _bc) < 10.0
+# The ± : the voltage uncertainty through the curve, 5 % steps, wide where it is flat.
+assert _bat.uncertainty(None, _bc) is None
+assert _bat.uncertainty(15.3, _bc) == 10            # 3.83 V/cell, mid-curve
+assert _bat.uncertainty(16.8, _bc) == 5             # full
+assert _bat.uncertainty(14.0, _bc) == 5             # steep low end
+assert _bat.text(52.0, _bat.LEVEL_OK, 10) == "50 ± 10 %"
+assert _bat.text(8.0, _bat.LEVEL_CRITICAL, 5) == "10 ± 5 % RETURN"
+assert _bat.level(50.0, _bc) == _bat.LEVEL_OK
+assert _bat.level(20.0, _bc) == _bat.LEVEL_LOW
+assert _bat.level(10.0, _bc) == _bat.LEVEL_CRITICAL
+_now = time.monotonic()
+assert _bat_txt(_RS(battery_v=16.0, battery_v_peak=16.0, battery_t=_now), _bc) == (
+    "80 ± 10 %", theme.OK)
+assert _bat_txt(_RS(battery_v=14.6, battery_v_peak=14.6, battery_t=_now), _bc)[1] == theme.WARN
+_crit = _bat_txt(_RS(battery_v=13.2, battery_v_peak=14.0, battery_t=_now), _bc)
+assert _crit[1] == theme.ERR and _crit[0].endswith("RETURN"), _crit
+# A 98 % from the autopilot changes nothing: the estimate is the voltage's.
+assert _bat_txt(_RS(battery_v=14.0, battery_v_peak=14.0, battery_pct=0.98,
+                    battery_t=_now), _bc)[1] == theme.ERR
+assert _bat_txt(_RS(battery_v=16.0, battery_v_peak=16.0,
+                    battery_t=_now - 60.0), _bc)[1] == theme.TEXT_DIM
+assert _bat_txt(_RS(), _bc)[0] == "no data"
+# A percentage without a voltage is not a reading.
+assert _bat_txt(_RS(battery_pct=0.98, battery_t=_now), _bc)[0] == "no data"
 # The topic is registered for diagnostics purely by living in TopicsConfig.
 assert cfg.topics.battery == "/mavros/battery"
 assert cfg.topics.battery in cfg.diagnostics.warn_age_s
@@ -2778,6 +2820,28 @@ _v = _sum(_rd, armed=False)
 assert "arms itself" in _v.state and _v.level == "warn" and _v.rearm.enabled
 assert not _sum(_rd, armed=False, estop_latched=True).rearm.enabled
 assert not _sum(_rd, armed=False, run_active=True).rearm.enabled
+# (2026-12-03, owner) An operator's E-STOP is never undone by the guardian; Arm again
+# never under the guardian (it would put the thrusters back on passthrough under it).
+assert "will NOT arm" in _sum(_rd, armed=False, estop_latched=True).state
+_v = _sum(_rd, armed=False, mode="GUIDED")
+assert not _v.rearm.enabled and "Take back control first" in _v.rearm.reason
+assert _v.reclaim.enabled
+_scr =_g.GuardianReadout.from_json(
+    {"connected": True, "armed": False, "mode": "MANUAL", "guardian_on": True,
+     "check": _ready, "script": {"seen": True, "alive_age": 0.4, "state": "watch",
+                                 "estop_kept": True, "stream_neutral": False}},
+    received_mono=_now)
+assert _scr.script_seen and not _scr.script_silent and _scr.estop_kept
+_v = _sum(_scr, armed=False)
+assert "will NOT arm" in _v.state and "script alive" in _v.setup[0], (_v.state, _v.setup)
+_scr.script = dict(_scr.script, alive_age=9.0)                  # the script went silent
+_v = _sum(_scr)
+assert _v.state.startswith("SCRIPT STOPPED") and _v.level == "err"
+assert "SCRIPT SILENT" in _v.setup[0] and _v.setup[1] == "err" and not _scr.estop_kept
+_scr.script = {"seen": False, "alive_age": None}               # an older script
+assert "no alive signal" in _sum(_scr).setup[0]
+assert _sum(_scr).state.startswith("ON")
+assert _g.GuardianReadout.from_json({"script": "x"}).script is None
 _v = _sum(_rd, mode="RTL")
 assert _v.state.startswith("TAKEN OVER") and _v.reclaim.enabled
 _v = _sum(_rd, mode="GUIDED", run_active=True)
@@ -3095,7 +3159,10 @@ assert _sup.step(30.0, _smp(_lk.NO_BOAT), _inp()) == [] and _sup.state == _lk.WA
 # offer; a BAD signal meanwhile orders nothing (the guardian already drives).
 _sup = _lk.LinkSupervisor(_lc)
 _tk = {"guardian_in_charge": True, "fcu_mode": "GUIDED"}
-_sup.step(0.0, _smp(_lk.GOOD, hb_silent=True), _inp(**_tk))
+# (2026-12-03) The motor gate closes at once (RC throttle would nudge GUIDED's speed).
+_k0 = _kinds(_sup.step(0.0, _smp(_lk.GOOD, hb_silent=True), _inp(**_tk)))
+assert _k0.count("disable") == 1 and _sup.motors_held, _k0
+assert "disable" not in _kinds(_sup.step(0.5, _smp(_lk.GOOD, hb_silent=True), _inp(**_tk)))
 assert _sup.status(0.0, _smp(_lk.GOOD, hb_silent=True),
                    _inp(**_tk))[0].startswith("TAKEN OVER (link lost)")
 assert _sup.step(1.0, _smp(_lk.GOOD), _inp(**_tk)) == []      # the heartbeat back: wait
@@ -3107,7 +3174,16 @@ assert "rth_start" not in _kinds(_sup.step(13.0, _smp(_lk.BAD), _inp(**_tk))) an
 _out = _sup.take_back(14.0, _inp(**_tk))
 assert _kinds(_out) == ["hold_here", "banner"]
 _out = _sup.step(15.0, _smp(_lk.GOOD), _inp(fcu_mode="MANUAL"))
-assert _kinds(_out) == ["hold_here", "banner"], _out           # motors never closed here
+assert _kinds(_out) == ["hold_here", "enable", "banner"], _out   # gate re-opened at MANUAL
+assert not _sup.motors_held
+# E-STOP during it: the gate stays closed (Motors back ON / Release E-STOP re-open it).
+_sup = _lk.LinkSupervisor(_lc)
+_sup.step(0.0, _smp(_lk.GOOD), _inp(**_tk))
+assert _sup.cancel(1.0, "E-STOP", send_stop=False) == [] and _sup.motors_held
+_out = _sup.step(2.0, _smp(_lk.GOOD), _inp(fcu_mode="MANUAL", armed=False, estop_latched=True))
+assert "enable" not in _kinds(_out) and _sup.motors_held
+_sup.motors_released()
+assert not _sup.motors_held
 assert _lk.LinkSupervisor(_lc).take_back(0.0, _inp(), "x") == []   # nothing to take back
 # The order never reached the boat, and the link is fine again: control back at once.
 _sup = _lk.LinkSupervisor(_lc)
@@ -3295,7 +3371,8 @@ try:
     _lsent.clear()
     w.bus.estop_state_changed.emit("estop")
     app.processEvents()
-    assert _lsent == ["rth_stop"] and w.link_sup.suppressed, _lsent
+    # (2026-12-03) every E-STOP tells the guardian: rth_estop (latched, hands back).
+    assert _lsent == ["rth_estop"] and w.link_sup.suppressed, _lsent
     _lemit(-85)
     assert not w.link_box.motors_btn.isHidden() and w.link_box.motors_btn.isEnabled()
     assert any("Motors back ON" in b for b in w.run_session.start_blockers())
@@ -3343,6 +3420,15 @@ try:
     w.guardian_box.reclaim_button.click()
     assert app.activeModalWidget() is None and _lsent == ["reclaim"], _lsent
     _lemit(-60)
+    # (2026-12-03) An E-STOP outside a weak-link return (a link-loss takeover, or no
+    # takeover at all) still tells the guardian: latched, never re-armed by it.
+    w.link_sup.reset()
+    _lemit(-60)
+    _lsent.clear()
+    w.bus.estop_state_changed.emit("estop")
+    app.processEvents()
+    assert _lsent == ["rth_estop"] and w.link_sup.rth_seq is not None, _lsent
+    w.link_sup.reset()
     # Clear Paths empties the area; a run start (reset_experiment) does not.
     w.store.reset_experiment()
     assert w.store.link_area.cells
@@ -3441,7 +3527,7 @@ try:
     w.store.fcu_heartbeat_t = time.monotonic() - 10.0
     w._on_tick()
     assert len(w.link_sound.played) == _lnow and _lsent == []
-    assert w.link_box.text_of("Auto-return").startswith("off: the session")
+    assert w.link_box.text_of("Auto-return").startswith("off: session")
     # Outside a real session the box hides and the supervisor forgets.
     _gm.launch_running = False
     w._on_tick()

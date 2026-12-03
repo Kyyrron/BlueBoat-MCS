@@ -4,7 +4,8 @@ Sections (all collapsible):
 * **Guardian** — the link guardian's box (``mcs/gui/guardian_box.py``),
   hosted at the very top via :meth:`set_header`.
 * **Robot** — live pose, GPS, heading, speed, controller, mission state,
-  motor commands, battery charge, travelled distance, elapsed time.
+  motor commands, battery charge (from the voltage), travelled distance,
+  elapsed time.
 * **Pinger** (2026-11-24) — the run's pinger mode and source, the applied
   filter, then the FILTERED estimate as ``/blueboat/pinger/estimate`` reports
   it (status coloured, position, distance, fix age and rate, 95 % radius,
@@ -36,17 +37,17 @@ from PySide6.QtWidgets import (
 )
 
 from mcs.config.settings import AppConfig
+from mcs.core import battery
 from mcs.core import pinger_filter as pf
 from mcs.core.clock import format_clock, station_clock
 from mcs.gui import theme
 from mcs.gui.widgets import CollapsibleSection, InfoGrid, StatusLed
 from mcs.models.store import DataStore, TargetMode, finite_float
 
-# Battery row thresholds: below 40 % is a "plan the return" warning, below
-# 20 % an error. A row older than this is greyed rather than trusted.
-_BATTERY_WARN_FRAC = 0.40
-_BATTERY_ERR_FRAC = 0.20
-_BATTERY_STALE_S = 15.0
+# Battery row (2026-12-03, owner order): charge from the voltage, levels from BatteryConfig and
+# mcs/core/battery.py, which says why the autopilot's own percentage is never shown.
+_BATTERY_COLORS = {battery.LEVEL_OK: theme.OK, battery.LEVEL_LOW: theme.WARN,
+                   battery.LEVEL_CRITICAL: theme.ERR}
 
 #: Status colours of the filtered pinger estimate.
 _STATUS_COLORS = {"tracking": theme.OK, "coasting": theme.WARN, "stale": theme.ERR,
@@ -87,6 +88,7 @@ class LeftPanel(QWidget):
                     "Mission state", "Left motor", "Right motor", "Battery",
                     "Travelled", "Elapsed"):
             self.robot_grid.add_row(key)
+        self.robot_grid.set_tooltip("Battery", battery.tooltip(cfg.battery))
         sec_robot.add_widget(self.robot_grid)
         layout.addWidget(sec_robot)
 
@@ -146,7 +148,9 @@ class LeftPanel(QWidget):
         g.set("Mission state", *self._mission_state_text())
         g.set("Left motor", f"{r.thrust_left:+6.2f} N")
         g.set("Right motor", f"{r.thrust_right:+6.2f} N")
-        g.set("Battery", *_battery_text(r))
+        g.set("Battery", *_battery_text(r, self._cfg.battery))
+        g.set_tooltip("Battery", battery.tooltip(self._cfg.battery, r.battery_v,
+                                                 r.battery_v_peak))
         g.set("Travelled", f"{r.travelled_m:8.1f} m")
         elapsed = s.mission.elapsed_s()
         g.set("Elapsed", format_clock(elapsed) if elapsed is not None else "—")
@@ -190,7 +194,8 @@ class LeftPanel(QWidget):
         src = echo.get("pinger_source") or (est.source if est.payload else "")
         pg.set("Source", _SOURCE_TEXT.get(src, "—"))
         if echo:
-            text = f"{echo.get('preset', '?')} · {str(echo.get('hash') or '')[:8]}"
+            # (2026-12-03, owner order) the preset only: the parameter hash is not shown.
+            text = str(echo.get("preset", "?"))
             pf_state = s.pinger_filter
             if pf_state.sent_seq is None:
                 color = None
@@ -314,30 +319,24 @@ class LeftPanel(QWidget):
         self._outer.addWidget(widget)
 
 
-def _battery_text(r) -> tuple[str, str]:
-    """Charge fraction (and pack voltage when the FCU reports one).
+def _battery_text(r, cfg) -> tuple[str, str]:
+    """The charge estimated from the pack voltage, ``45 ± 10 %``, coloured by level.
 
-    ``BatteryState.percentage`` is a 0..1 fraction, hence the x100. The row
-    greys out once the stream goes quiet rather than showing a stale charge
-    as if it were live -- /mavros/battery only exists on the real boat, so
-    in simulation it stays "no data" for the whole run.
+    (2026-12-03, owner order) Never ``BatteryState.percentage``: the autopilot's
+    coulomb count since its own boot, which read 98 % on a pack at 13 %
+    (``mcs/core/battery.py``). The row greys out once the stream goes quiet rather
+    than showing a stale charge as if it were live -- /mavros/battery only exists on
+    the real boat, so in simulation it stays "no data" for the whole run.
     """
-    if r.battery_pct is None and r.battery_v is None:
-        return "no data", theme.TEXT_DIM
-    parts = []
-    if r.battery_pct is not None:
-        parts.append(f"{r.battery_pct * 100.0:5.1f} %")
-    if r.battery_v is not None:
-        parts.append(f"{r.battery_v:5.2f} V")
-    text = "  ".join(parts)
-    if r.battery_t is None or (station_clock().now() - r.battery_t) > _BATTERY_STALE_S:
-        return text, theme.TEXT_DIM
-    pct = r.battery_pct
+    volts = r.battery_v_peak if r.battery_v_peak is not None else r.battery_v
+    pct = battery.percent(volts, cfg)
     if pct is None:
-        return text, theme.OK
-    if pct >= _BATTERY_WARN_FRAC:
-        return text, theme.OK
-    return text, theme.WARN if pct >= _BATTERY_ERR_FRAC else theme.ERR
+        return "no data", theme.TEXT_DIM
+    lvl = battery.level(pct, cfg)
+    text = battery.text(pct, lvl, battery.uncertainty(volts, cfg))
+    if r.battery_t is None or (station_clock().now() - r.battery_t) > cfg.stale_s:
+        return text, theme.TEXT_DIM
+    return text, _BATTERY_COLORS.get(lvl, theme.OK)
 
 
 def _deg(rad: float) -> float:

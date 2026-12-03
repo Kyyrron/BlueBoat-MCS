@@ -217,7 +217,9 @@ class GuardianBox(CollapsibleSection):
                     "Switch the guardian OFF for this session (it is ON by default).")
         self._apply(self.rearm_button, view.rearm,
                     "Arm the autopilot again (the boat briefly leaves override). "
-                    "Needed after an E-STOP; the guardian also arms by itself.")
+                    "Needed after an E-STOP: the guardian never re-arms a boat the "
+                    "operator stopped (it arms by itself only one the session could not "
+                    "arm). Greyed while the guardian holds the boat.")
         self._apply(self.set_home_button, view.set_home,
                     "Guardian Home = the boat's position now: a link loss brings the "
                     "boat back along its path to this point, where it holds (LOITER).")

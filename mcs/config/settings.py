@@ -304,6 +304,24 @@ class GuardianConfig:
 
 
 @dataclass
+class BatteryConfig:
+    """The left panel's Battery row (owner order, 2026-12-03): a charge estimated from
+    the pack voltage, never the autopilot's percentage (``mcs/core/battery.py`` says why).
+
+    The estimate is taken from the highest pack voltage of the last ``peak_window_s``
+    seconds (thrust sag) through a typical Li-ion curve, not one measured on the boat's
+    pack: tune the levels in ``config.json`` (``"battery": {...}``)."""
+
+    cells: int = 4                        # the BlueBoat's 14.8 V Li-ion pack is 4S
+    low_pct: float = 30.0                 # amber: plan the return (about 14.9 V on 4S)
+    critical_pct: float = 15.0            # red "RETURN": come back now (about 14.4 V on 4S)
+    peak_window_s: float = 30.0           # thrust sag: judge on the recent peak
+    # The row's ±: this voltage error per cell pushed through the curve (±10 % mid-range).
+    cell_v_uncertainty: float = 0.05
+    stale_s: float = 15.0                 # older than this: greyed, not trusted
+
+
+@dataclass
 class LinkConfig:
     """Weak-link alarm and return (owner order, 2026-12-02), real-robot sessions only.
 
@@ -565,6 +583,7 @@ class AppConfig:
     replay: ReplayConfig = field(default_factory=ReplayConfig)
     guardian: GuardianConfig = field(default_factory=GuardianConfig)
     link: LinkConfig = field(default_factory=LinkConfig)
+    battery: BatteryConfig = field(default_factory=BatteryConfig)
     perception: PerceptionConfig = field(default_factory=PerceptionConfig)
     sim_speed: SimSpeedConfig = field(default_factory=SimSpeedConfig)
     pinger: PingerConfig = field(default_factory=PingerConfig)

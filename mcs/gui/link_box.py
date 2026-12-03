@@ -21,6 +21,8 @@ the main window hands it:
 
 from __future__ import annotations
 
+import re
+
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -36,12 +38,62 @@ from PySide6.QtWidgets import (
 
 from mcs.core.link import LinkSample, pct
 from mcs.gui import theme
-from mcs.gui.widgets import CollapsibleSection, elide_middle
+from mcs.gui.widgets import CollapsibleSection
 
-_BOX_W = 300
-_MAX_CHARS = 34
+_BOX_W = 300                   # minimum width: the box grows to show every text whole
 _LEVEL_COLOUR = {"ok": theme.OK, "warn": theme.WARN, "err": theme.ERR,
                  "info": theme.TEXT, "off": theme.TEXT_DIM}
+
+# (2026-12-03, owner order) Short wording for the box: the rules' full sentences
+# (mcs.core.link, the companion) stay unchanged and are the tooltips; only what the box
+# shows is shortened. First match wins; no match = the text as it is.
+_SHORT: list[tuple[re.Pattern, str]] = [(re.compile(p), r) for p, r in (
+    # signal line
+    (r"^(.* · )WEAK - risky$", r"\1WEAK"),
+    (r"^(.* · )BAD - loss likely$", r"\1BAD"),
+    (r"^0 % · NO BOAT on the WiFi$", "NO BOAT on WiFi"),
+    # Auto-return row
+    (r"^RETURNING — link fine: Take back control$", "RETURNING · link fine"),
+    (r"^RETURNING — the guardian drives home$", "RETURNING home"),
+    (r"^RETURNING — ordering the guardian…$", "ordering return…"),
+    (r"^taking back control…$", "handing back…"),
+    (r"^TAKEN OVER — link fine: Take back control$", "TAKEN OVER · link fine"),
+    (r"^TAKEN OVER \(link lost\) — the guardian drives home$", "TAKEN OVER · going home"),
+    (r"^motors held — Motors back ON$", "motors held"),
+    (r"^off: real-robot sessions only$", "off (real boat only)"),
+    (r"^off: auto-return off in the config.*$", "off (config)"),
+    (r"^off: guardian companion not reporting$", "off: no guardian.py"),
+    (r"^off: old script on the autopilot.*$", "off: old script"),
+    (r"^off: E-STOP latched$", "off: E-STOP"),
+    (r"^off: boat disarmed$", "off: disarmed"),
+    (r"^off: cancelled by the operator.*$", "off: cancelled"),
+    (r"^waiting for the link report and the heartbeat$", "waiting…"),
+    (r"^BAD — return in (\d+) s$", r"BAD · return in \1 s"),
+    (r"^armed — after (\S+) s BAD$", r"armed · \1 s BAD"),
+    # Router row
+    (r"^router login refused.*$", "login refused"),
+    (r"^router unreachable.*$", "unreachable"),
+    (r"^router not polled.*$", "not polled"),
+    (r"^router reading (\d+) s old$", r"reading \1 s old"),
+    (r"^no router reading yet$", "no reading yet"),
+    (r"^no signal strength in the router's report$", "no signal value"),
+    (r"^guardian companion not reporting$", "no guardian.py"),
+    (r"^older guardian companion: no link report$", "old guardian.py"),
+    (r"^router: boat not on the Base Station WiFi$", "boat not on WiFi"),
+    (r"^router: waiting for the first reading$", "waiting…"),
+    (r"^router: ([^:(]+?)\s*[:(].*$", r"\1"),     # first phrase of an unexpected error
+    (r"^router: (.*)$", r"\1"),
+    (r"^(\d+) stations on the Base Station WiFi: set the boat's MAC$", r"\1 stations: set boat_mac"),
+    (r"^read · (\d+ stations?) on the WiFi$", r"ok · \1"),
+)]
+
+
+def short_text(text: str) -> str:
+    """What the box shows for ``text`` (its tooltip keeps ``text``)."""
+    for pattern, repl in _SHORT:
+        if pattern.match(text):
+            return pattern.sub(repl, text, count=1)
+    return text
 
 
 class SignalBar(QWidget):
@@ -103,7 +155,7 @@ class FloatingLinkBox(QWidget):
         self.setObjectName("floatingLinkBox")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(theme.floating_box_style("floatingLinkBox"))
-        self.setFixedWidth(_BOX_W)
+        self.setFixedWidth(_BOX_W)     # (2026-12-03) re-set to the widest text: _fit_width
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -134,8 +186,10 @@ class FloatingLinkBox(QWidget):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
         self._values: dict[str, QLabel] = {}
+        self._keys_w = 0                     # widest row name (fixed), for _fit_width
         for row, key in enumerate(self._ROWS):
             k = QLabel(key)
+            self._keys_w = max(self._keys_w, k.sizeHint().width())
             k.setStyleSheet(f"color: {theme.TEXT_DIM};")
             v = QLabel("—")
             v.setObjectName("valueLabel")
@@ -168,7 +222,7 @@ class FloatingLinkBox(QWidget):
     # ---------------------------------------------------------------- helpers
     def _set(self, key: str, text: str, level: str = "info") -> None:
         label = self._values[key]
-        shown = elide_middle(text, _MAX_CHARS)
+        shown = short_text(text)
         if label.text() != shown:
             label.setText(shown)
         if label.toolTip() != text:
@@ -198,10 +252,13 @@ class FloatingLinkBox(QWidget):
         colour = _LEVEL_COLOUR[level]
         ticks = sorted({pct(cfg.bad_dbm), pct(cfg.fair_dbm), pct(cfg.good_dbm)})
         self.bar.set_state(s.pct, colour, ticks)
-        text = s.text()
+        full = s.text()
+        text = short_text(full)
         style = f"color: {colour}; font-weight: bold; font-size: 15px;"
         if self.level_label.text() != text:
             self.level_label.setText(text)
+        if self.level_label.toolTip() != full:
+            self.level_label.setToolTip(full)
         if self.level_label.styleSheet() != style:
             self.level_label.setStyleSheet(style)
 
@@ -225,4 +282,18 @@ class FloatingLinkBox(QWidget):
                if enabled else why)
         if self.motors_btn.toolTip() != tip:
             self.motors_btn.setToolTip(tip)
+        self._fit_width()
         self.adjustSize()
+
+    def _fit_width(self) -> None:
+        """(2026-12-03, owner order) The box as wide as its widest line, at least
+        ``_BOX_W``: every text is shown whole, and the box narrows again after.
+        Measured from the labels' own size hints (Qt's layouts cache theirs)."""
+        pad = 6 + 6 + 4 + 12          # section margins, grid margins, slack
+        keys = self._keys_w
+        values = max(v.sizeHint().width() for v in self._values.values())
+        level = 22 + self.level_label.sizeHint().width() + self.help_btn.width() + 12
+        buttons = max(self.motors_btn.sizeHint().width(), self.take_back_btn.sizeHint().width())
+        w = max(_BOX_W, pad + max(keys + 10 + values, level, buttons))
+        if self.width() != w or self.minimumWidth() != w:
+            self.setFixedWidth(w)

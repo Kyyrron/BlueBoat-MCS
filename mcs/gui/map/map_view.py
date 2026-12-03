@@ -520,8 +520,10 @@ class MapView(QGraphicsView):
         self._waiting_label.setVisible(not ready)
         if not ready:
             self._waiting_label.adjustSize()
+            # (2026-12-03, owner order) in the middle of the (still empty) map
             self._waiting_label.move(
-                (self.width() - self._waiting_label.width()) // 2, 12)
+                (self.width() - self._waiting_label.width()) // 2,
+                (self.height() - self._waiting_label.height()) // 2)
             for item in (self.robot_item, self.robot_track, self.pinger_track,
                          self.mission_path, self.start_marker, self.predicted_path,
                          self.target_line, self.pinger_marker,

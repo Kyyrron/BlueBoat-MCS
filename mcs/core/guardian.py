@@ -52,6 +52,10 @@ DEFAULT_TIMEOUT_S = 15
 STATUS_FRESH_S = 4.0
 #: ``home.source`` values that are the script's own Guardian Home (2026-11-26).
 GUARDIAN_HOME_SOURCES = frozenset({"guardian ON", "Set Home"})
+#: (2026-12-03) The script's alive signal older than this, once seen: the script is not
+#: running and the boat is NOT protected (ArduPilot's own failsafe cannot move or stop
+#: thrusters on the laptop's passthrough mapping).
+SCRIPT_SILENT_S = 5.0
 
 
 @dataclass
@@ -73,6 +77,9 @@ class GuardianReadout:
     safety: dict | None = None               # {state, n, run, detail} (2026-11-25)
     link: dict | None = None                 # router's view of the WiFi (2026-12-02)
     rth: dict | None = None                  # weak-link return {state, detail, seq, want}
+    #: (2026-12-03) the script's alive signal {seen, alive_age, state, estop_kept,
+    #: stream_neutral}; None from an older companion.
+    script: dict | None = None
 
     @classmethod
     def from_json(cls, payload: dict, received_mono: float | None = None
@@ -101,6 +108,8 @@ class GuardianReadout:
                     else None),
             link=payload.get("link") if isinstance(payload.get("link"), dict) else None,
             rth=payload.get("rth") if isinstance(payload.get("rth"), dict) else None,
+            script=(payload.get("script") if isinstance(payload.get("script"), dict)
+                    else None),
         )
 
     def fresh(self, now: float | None = None, max_age_s: float = STATUS_FRESH_S) -> bool:
@@ -130,6 +139,26 @@ class GuardianReadout:
     def rth_supported(self) -> bool:
         """The script on the autopilot has LGRD_RTH (the last check says so)."""
         return bool((self.check or {}).get("rth"))
+
+    @property
+    def script_seen(self) -> bool:
+        """(2026-12-03) The script's alive signal arrived since the companion started
+        (False: an older script, or the script not running)."""
+        return bool((self.script or {}).get("seen"))
+
+    @property
+    def script_silent(self) -> bool:
+        """The alive signal was seen and has stopped: the script is not running."""
+        age = (self.script or {}).get("alive_age")
+        return (self.script_seen and isinstance(age, (int, float))
+                and age > SCRIPT_SILENT_S)
+
+    @property
+    def estop_kept(self) -> bool:
+        """The script holds an operator's E-STOP: it will not arm or return the boat on
+        a link loss (owner, 2026-12-03)."""
+        return self.script_seen and not self.script_silent and bool(
+            (self.script or {}).get("estop_kept"))
 
     def check_items(self) -> list[dict]:
         items = (self.check or {}).get("items") or []
@@ -229,6 +258,15 @@ def summarize(r: GuardianReadout | None, *, real_session: bool, companion_found:
     else:
         fails = [i["name"] for i in r.check_items() if i.get("level") == "fail"]
         setup = ("NOT READY: " + ", ".join(fails), "err")
+    # (2026-12-03) The script's alive signal, beside Check's verdict.
+    if reporting and r.check is not None and r.script_installed:
+        if r.script_silent:
+            setup = (setup[0] + " · SCRIPT SILENT", "err")
+        elif r.script_seen:
+            setup = (setup[0] + " · script alive", setup[1])
+        elif r.script is not None:
+            setup = (setup[0] + " · no alive signal (older script?)",
+                     "warn" if setup[1] == "ok" else setup[1])
     if reporting and r.home and r.home.get("lat") is not None:
         src = r.home.get("source")
         home = ((f"{src} · " if src else "") + f"{r.home['lat']:.6f}, {r.home['lon']:.6f}",
@@ -268,6 +306,9 @@ def summarize(r: GuardianReadout | None, *, real_session: bool, companion_found:
         state, level = "Checking the guardian on the autopilot…", "info"
     elif not r.script_installed:
         state, level = "NOT INSTALLED — upload the script (README)", "err"
+    elif r.script_silent:
+        state, level = ("SCRIPT STOPPED — the boat is NOT protected (restart the "
+                        "autopilot)"), "err"
     elif not r.ready:
         state, level = "NOT READY — see Setup", "err"
     elif r.guardian_on is False:
@@ -288,6 +329,10 @@ def summarize(r: GuardianReadout | None, *, real_session: bool, companion_found:
     elif armed:
         timeout = (r.check or {}).get("timeout") or DEFAULT_TIMEOUT_S
         state, level = f"ON — {way} after {timeout:g} s without this laptop", "ok"
+    elif r.estop_kept or estop_latched:
+        # (2026-12-03, owner) An operator's E-STOP is never undone by the guardian.
+        state, level = ("ON — stopped by the operator: will NOT arm or return on link "
+                        "loss (Arm again re-arms)"), "warn"
     else:
         state, level = "ON — autopilot disarmed: arms itself on link loss", "warn"
 
@@ -306,10 +351,14 @@ def summarize(r: GuardianReadout | None, *, real_session: bool, companion_found:
     setup_action = gate(*base, (not run_active, "a run is active"))
     toggle_on = bool(reporting and not r.want_on)
     toggle = gate(*base, (bool(reporting and r.script_installed), "the script is not installed"))
+    # (2026-12-03) Never while the guardian (or a failsafe) holds the boat: rearm puts the
+    # thrusters back on passthrough under it. Take back control first.
     rearm = gate((fcu_connected, "the boat is not connected"),
                  (not armed, "the autopilot is already armed"),
                  (not estop_latched, "E-STOP latched — release it first"),
-                 (not run_active, "a run is active — stop it first"))
+                 (not run_active, "a run is active — stop it first"),
+                 (not autonomous, (f"the boat is in {mode}: the guardian is in control — "
+                                   "Take back control first")))
     # No run gate: the hand-back resumes the run on purpose, exactly as the
     # script's own does.
     reclaim = gate(*base, (autonomous, ("nothing to take back: the boat is not "

@@ -83,6 +83,19 @@ class InfoGrid(QWidget):
         self._grid.addWidget(vlabel, row, 1)
         self._values[key] = vlabel
 
+    def set_tooltip(self, key: str, text: str) -> None:
+        """(2026-12-03) A hover explanation on the row *key* (key and value)."""
+        label = self._values.get(key)
+        if label is None:
+            return
+        if label.toolTip() == text:
+            return
+        label.setToolTip(text)
+        row = self._grid.getItemPosition(self._grid.indexOf(label))[0]
+        item = self._grid.itemAtPosition(row, 0)
+        if item is not None and item.widget() is not None:
+            item.widget().setToolTip(text)
+
     def set(self, key: str, value: str, color: str | None = None) -> None:
         label = self._values.get(key)
         if label is None:

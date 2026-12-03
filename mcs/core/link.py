@@ -380,6 +380,13 @@ class LinkSupervisor:
             elif inp.guardian_in_charge and inp.guardian_on is not False:
                 # A link-loss takeover (the script's own timers): the boat drives home
                 # until the operator takes control back.
+                if not self.motors_held:
+                    # (2026-12-03) Close the motor gate, as a weak-link return does: in
+                    # GUIDED / RTL the laptop's RC throttle would raise the autopilot's
+                    # speed (Rover Mode::calc_speed_nudge). Re-opened at the hand-back
+                    # (``_reopen``) or by Motors back ON.
+                    out.append(Intent("disable"))
+                    self.motors_held = True
                 self._offer(out, fine_for, "the guardian drives the boat home (link loss)")
             else:
                 self.offer = self.offer_said = False
@@ -480,7 +487,10 @@ class LinkSupervisor:
 
     def cancel(self, now: float, why: str, send_stop: bool = True) -> list[Intent]:
         """E-STOP: a return in progress ends (``rth_stop`` = the hand-back order), the
-        boat stays stopped, no new return until ``release_s`` of good link."""
+        boat stays stopped, no new return until ``release_s`` of good link. (2026-12-03)
+        The main window sends ``rth_estop`` itself at every E-STOP (the guardian latches
+        it and hands back, a link-loss takeover included) and calls this with
+        ``send_stop=False``."""
         if self.state not in (RETURNING, HANDBACK):
             return []
         self.state = WATCH
@@ -667,7 +677,13 @@ def behaviour_summary(cfg, neutral_s: float | None = None,
          "the laptop is heard: released at once"),
         (f"no laptop for {t}",
          ("the guardian drives home: the run's safety way back, else its trail to the "
-          "Guardian Home; waits there (LOITER). The laptop does nothing meanwhile"), back),
+          "Guardian Home; waits there (LOITER). Once the link is back the station holds its motors off. "
+          "Never after an E-STOP: that boat stays disarmed, thrusters neutral"), back),
+        ("laptop heard, its thrust stream stopped for 2 s",
+         "thrusters neutral (robot_interface not streaming)", "the stream resumes: released"),
+        ("the guardian script stops (GUARDIAN box: SCRIPT STOPPED)",
+         "NO protection: ArduPilot's own failsafe cannot move or stop the thrusters",
+         "restart the autopilot"),
         ("guardian OFF", "none of this: the boat keeps its last command", "—"),
     ]
     weak = [((f"below {cfg.fair_dbm:g} dBm (WEAK), the boat off the WiFi, or no heartbeat "
@@ -687,7 +703,8 @@ def behaviour_summary(cfg, neutral_s: float | None = None,
         weak += [("BAD", "nothing more: auto-return is OFF (Settings)", "—")]
     buttons = [
         ("E-STOP", ("thrust 0, motors off, disarmed, latched; no auto-return; ends a "
-                    "return (the boat stays stopped)"), "Release E-STOP, then Arm again"),
+                    "return or a takeover (the boat stays stopped); the guardian never "
+                    "re-arms it, even on a link loss"), "Release E-STOP, then Arm again"),
         ("Take back control", ("the guardian gives the boat back now (MANUAL): it holds "
                                "where it is, run paused, motors on"),
          "Continue Original Mission"),

@@ -68,7 +68,9 @@ can act (the tooltip says why not):
   OFF: the boat would then drift on a link loss).
 * **Arm again** — re-arm the autopilot (the boat briefly leaves override);
   needed after an E-STOP, which disarms, or when arming failed at connection.
-  The guardian also arms the boat itself if it has to take over.
+  The guardian arms the boat itself on a link loss only when arming failed at
+  connection: never a boat the operator stopped with E-STOP (2026-12-03). Greyed
+  while the guardian holds the boat (Take back control first).
 * **Take back control** — one press, no question (2026-12-02): the guardian
   gives the boat back (HOLD, thrusters back to the station, MANUAL); the boat
   holds where it is, the run stays paused, the motors come back on. Since
